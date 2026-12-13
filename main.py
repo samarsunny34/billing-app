@@ -234,7 +234,11 @@ def run_app():
     root.title("Billing App for Shops — by Samar Sunny")
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
     root.geometry(f"{min(1280, sw)}x{min(820, sh - 60)}")
-    root.minsize(1050, 680)
+    root.minsize(900, 560)
+    try:
+        root.state("zoomed")
+    except tk.TclError:
+        pass
     root.configure(bg=GREY_BG)
 
     style = ttk.Style()
@@ -289,7 +293,7 @@ def run_app():
         return f, e
 
     def tree(parent, cols, widths):
-        rows = max(4, min(12, (root.winfo_screenheight() - 720) // 26))
+        rows = max(3, min(10, (root.winfo_screenheight() - 780) // 26))
         t = ttk.Treeview(parent, columns=cols, show="headings", height=rows)
         for c, w in zip(cols, widths):
             t.heading(c, text=c)
@@ -320,8 +324,8 @@ def run_app():
     add_btn = tk.Button(row, text="+ Add Item", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"))
     add_btn.pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=14)
 
-    tf = tk.Frame(bill_page, bg=GREY_BG); tf.pack(fill="both", expand=True, pady=4)
-    bill_tree = tree(tf, ["Item Name", "Quantity", "Price (PKR)", "Total (PKR)", "Page"], [520, 180, 180, 200, 90])
+    tf_bill = tk.Frame(bill_page, bg=GREY_BG); tf_bill.pack(fill="both", expand=True, pady=4)
+    bill_tree = tree(tf_bill, ["Item Name", "Quantity", "Price (PKR)", "Total (PKR)", "Page"], [520, 180, 180, 200, 90])
 
     summary = tk.Frame(bill_page, bg="white", bd=1, relief="solid")
     summary.pack(fill="x", pady=6)
@@ -480,12 +484,12 @@ def run_app():
     row = tk.Frame(items_page, bg=GREY_BG); row.pack(fill="x", pady=4)
     f, s_search = field(row, "Search Item"); f.pack(side="left", expand=True, fill="x", padx=3)
     alert_lbl = tk.Label(items_page, text="", bg="#ffebee", fg=RED, font=("Segoe UI", 11, "bold"), anchor="w")
-    tf = tk.Frame(items_page, bg=GREY_BG); tf.pack(fill="both", expand=True)
+    tf_items = tk.Frame(items_page, bg=GREY_BG); tf_items.pack(fill="both", expand=True)
     items_tree = None
 
     def refresh_items():
         nonlocal items_tree
-        for w in tf.winfo_children():
+        for w in tf_items.winfo_children():
             w.destroy()
         cols = ["Item Name", "Qty in Stock"]
         widths = [520, 220]
@@ -494,7 +498,7 @@ def run_app():
         cols.append("Sale Price (PKR)"); widths.append(220)
         if db.get("show_profit") == "1":
             cols.append("Profit / Item"); widths.append(200)
-        items_tree = tree(tf, cols, widths)
+        items_tree = tree(tf_items, cols, widths)
         items_tree.tag_configure("low", background="#ffebee", foreground=RED)
         q = s_search.get().strip()
         rows = db.conn.execute(
@@ -514,7 +518,7 @@ def run_app():
             items_tree.insert("", "end", iid=str(r["id"]), values=vals, tags=("low",) if is_low else ())
         if low:
             alert_lbl.config(text="Low Stock Alert:  " + "   ·   ".join(low))
-            alert_lbl.pack(fill="x", pady=(0, 6), before=tf)
+            alert_lbl.pack(fill="x", pady=(0, 6), before=tf_items)
         else:
             alert_lbl.pack_forget()
         items_tree.bind("<<TreeviewSelect>>", load_selected_item)
@@ -587,8 +591,8 @@ def run_app():
     row = tk.Frame(old_page, bg=GREY_BG); row.pack(fill="x")
     f, o_search = field(row, "Search Client / Phone"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, o_billno = field(row, "Bill Number"); f.pack(side="left", expand=True, fill="x", padx=3)
-    tf = tk.Frame(old_page, bg=GREY_BG); tf.pack(fill="both", expand=True, pady=8)
-    old_tree = tree(tf, ["Bill No", "Date", "Client Name", "Phone", "Grand Total", "Paid", "Balance"],
+    tf_old = tk.Frame(old_page, bg=GREY_BG); tf_old.pack(fill="both", expand=True, pady=8)
+    old_tree = tree(tf_old, ["Bill No", "Date", "Client Name", "Phone", "Grand Total", "Paid", "Balance"],
                     [170, 150, 260, 200, 170, 150, 150])
     old_tree.tag_configure("due", foreground=RED)
     pending_lbl = tk.Label(old_page, text="", bg=GREY_BG, fg=RED, font=("Segoe UI", 12, "bold"))
@@ -665,8 +669,8 @@ def run_app():
     for c in range(3):
         cards.columnconfigure(c, weight=1)
     tk.Label(report_page, text="Top Selling Items", bg=GREY_BG, font=("Segoe UI", 14, "bold")).pack(anchor="w")
-    tf = tk.Frame(report_page, bg=GREY_BG); tf.pack(fill="both", expand=True, pady=6)
-    report_tree = tree(tf, ["Item Name", "Qty Sold", "Sale Amount", "Profit"], [520, 220, 260, 260])
+    tf_report = tk.Frame(report_page, bg=GREY_BG); tf_report.pack(fill="both", expand=True, pady=6)
+    report_tree = tree(tf_report, ["Item Name", "Qty Sold", "Sale Amount", "Profit"], [520, 220, 260, 260])
 
     def bill_date_iso(s):
         for fmt in ("%d %b %Y", "%Y-%m-%d", "%d/%m/%Y"):
@@ -709,7 +713,7 @@ def run_app():
     set_page = pages["Settings"]
     left = tk.Frame(set_page, bg=GREY_BG); left.pack(side="left", fill="both", expand=True)
     right = tk.Frame(set_page, bg="white", bd=1, relief="solid")
-    right.pack(side="right", fill="y", padx=12, pady=8, ipadx=16, ipady=12)
+    right.pack(side="right", anchor="n", padx=12, pady=8, ipadx=16, ipady=12)
     tk.Label(right, text="Software by", bg="white", fg="#666666", font=("Segoe UI", 11, "bold")).pack(anchor="w")
     tk.Label(right, text="Samar Sunny", bg="white", fg=NAVY, font=("Segoe UI", 22, "bold")).pack(anchor="w", pady=4)
     tk.Label(right, text="To purchase this software, contact:", bg="white", font=("Segoe UI", 11)).pack(anchor="w", pady=(10, 4))
