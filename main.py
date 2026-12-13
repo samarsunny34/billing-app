@@ -70,6 +70,8 @@ class DB:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, bill_no TEXT, bill_date TEXT,
                 client TEXT, phone TEXT, subtotal REAL, discount REAL, previous REAL,
                 grand REAL, paid REAL, balance REAL);
+            CREATE TABLE IF NOT EXISTS clients(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT COLLATE NOCASE, phone TEXT);
             CREATE TABLE IF NOT EXISTS bill_items(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, bill_id INTEGER, name TEXT,
                 qty REAL, price REAL, purchase REAL DEFAULT 0, page INTEGER DEFAULT 1);
@@ -80,6 +82,12 @@ class DB:
             "show_purchase": "0", "show_profit": "0", "reduce_stock": "1",
             "low_stock": "20", "next_bill": "1",
         }
+        cols = [r[1] for r in c.execute("PRAGMA table_info(bills)")]
+        if "client_id" not in cols:
+            c.execute("ALTER TABLE bills ADD COLUMN client_id INTEGER")
+        for r in c.execute("SELECT id,client,phone FROM bills WHERE client_id IS NULL").fetchall():
+            cid = self.find_or_create_client(r["client"] or "", r["phone"] or "", commit=False)
+            c.execute("UPDATE bills SET client_id=? WHERE id=?", (cid, r["id"]))
         for k, v in defaults.items():
             c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
         c.commit()
@@ -98,25 +106,50 @@ class DB:
     def next_bill_no(self):
         return f"BILL-{int(self.get('next_bill', '1')):06d}"
 
-    def previous_balance(self, client="", phone=""):
+    def find_client(self, client="", phone=""):
         row = None
-        if phone.strip():
+        if phone.strip() and phone.strip() not in ("0", "00", "000", "0000"):
             row = self.conn.execute(
-                "SELECT balance FROM bills WHERE phone=? ORDER BY id DESC LIMIT 1", (phone.strip(),)
-            ).fetchone()
+                "SELECT * FROM clients WHERE phone=? ORDER BY id LIMIT 1", (phone.strip(),)).fetchone()
         if row is None and client.strip():
             row = self.conn.execute(
-                "SELECT balance FROM bills WHERE client=? COLLATE NOCASE ORDER BY id DESC LIMIT 1",
-                (client.strip(),),
-            ).fetchone()
-        return float(row["balance"]) if row else 0.0
+                "SELECT * FROM clients WHERE name=? COLLATE NOCASE ORDER BY id LIMIT 1",
+                (client.strip(),)).fetchone()
+        return row
+
+    def find_or_create_client(self, client="", phone="", commit=True):
+        row = self.find_client(client, phone)
+        if row:
+            if phone.strip() and not (row["phone"] or "").strip():
+                self.conn.execute("UPDATE clients SET phone=? WHERE id=?", (phone.strip(), row["id"]))
+            if commit:
+                self.conn.commit()
+            return row["id"]
+        cur = self.conn.execute("INSERT INTO clients(name,phone) VALUES(?,?)",
+                                (client.strip() or "Walk-in Client", phone.strip()))
+        if commit:
+            self.conn.commit()
+        return cur.lastrowid
+
+    def client_code(self, client_id):
+        return f"C-{int(client_id):04d}" if client_id else ""
+
+    def previous_balance(self, client="", phone=""):
+        row = self.find_client(client, phone)
+        if not row:
+            return 0.0
+        bill = self.conn.execute(
+            "SELECT balance FROM bills WHERE client_id=? ORDER BY id DESC LIMIT 1",
+            (row["id"],)).fetchone()
+        return float(bill["balance"]) if bill else 0.0
 
     def save_bill(self, bill_no, bill_date, client, phone, items, discount, previous, paid):
         subtotal, grand, balance = compute_totals(items, discount, previous, paid)
+        client_id = self.find_or_create_client(client, phone, commit=False)
         cur = self.conn.execute(
-            "INSERT INTO bills(bill_no,bill_date,client,phone,subtotal,discount,previous,grand,paid,balance)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (bill_no, bill_date, client, phone, subtotal, discount, previous, grand, paid, balance),
+            "INSERT INTO bills(bill_no,bill_date,client,phone,subtotal,discount,previous,grand,paid,balance,client_id)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (bill_no, bill_date, client, phone, subtotal, discount, previous, grand, paid, balance, client_id),
         )
         bill_id = cur.lastrowid
         for i in items:
@@ -313,7 +346,9 @@ def run_app():
     f, billdate_e = field(row, "Bill Date"); f.pack(side="left", expand=True, fill="x", padx=3)
     billdate_e.insert(0, date.today().strftime("%d %b %Y"))
 
-    row = tk.Frame(bill_page, bg=GREY_BG); row.pack(fill="x", pady=(8, 4))
+    client_id_lbl = tk.Label(bill_page, text="", bg=GREY_BG, fg=NAVY, font=("Segoe UI", 10, "bold"))
+    client_id_lbl.pack(anchor="w", padx=4)
+    row = tk.Frame(bill_page, bg=GREY_BG); row.pack(fill="x", pady=(2, 4))
     f = tk.Frame(row, bg=GREY_BG)
     tk.Label(f, text="Item Name", bg=GREY_BG, font=("Segoe UI", 11, "bold")).pack()
     item_e = ttk.Combobox(f, font=("Segoe UI", 12))
@@ -387,6 +422,8 @@ def run_app():
 
     def auto_previous(_=None):
         bal = db.previous_balance(client_e.get(), phone_e.get())
+        crow = db.find_client(client_e.get(), phone_e.get())
+        client_id_lbl.config(text=f"Client ID: {db.client_code(crow['id'])}" if crow else "New client - ID will be created on save")
         sum_vars["Previous Balance"].delete(0, "end")
         sum_vars["Previous Balance"].insert(0, money(bal))
         refresh_bill()
@@ -586,14 +623,24 @@ def run_app():
     tk.Button(btns, text="Backup Data", bg=GREEN, fg="white", font=("Segoe UI", 12, "bold"),
               command=backup).pack(side="left", padx=3, ipady=4, ipadx=16)
 
+    def bill_date_iso(s):
+        for fmt in ("%d %b %Y", "%Y-%m-%d", "%d/%m/%Y"):
+            try:
+                return datetime.strptime(str(s).strip(), fmt).date().isoformat()
+            except ValueError:
+                continue
+        return str(s)
+
     # ---------------- Old Bills page ----------------
     old_page = pages["Old Bills"]
     row = tk.Frame(old_page, bg=GREY_BG); row.pack(fill="x")
     f, o_search = field(row, "Search Client / Phone"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, o_billno = field(row, "Bill Number"); f.pack(side="left", expand=True, fill="x", padx=3)
+    f, o_from = field(row, "From Date (YYYY-MM-DD)"); f.pack(side="left", expand=True, fill="x", padx=3)
+    f, o_to = field(row, "To Date (YYYY-MM-DD)"); f.pack(side="left", expand=True, fill="x", padx=3)
     tf_old = tk.Frame(old_page, bg=GREY_BG); tf_old.pack(fill="both", expand=True, pady=8)
-    old_tree = tree(tf_old, ["Bill No", "Date", "Client Name", "Phone", "Grand Total", "Paid", "Balance"],
-                    [170, 150, 260, 200, 170, 150, 150])
+    old_tree = tree(tf_old, ["Bill No", "Date", "Client ID", "Client Name", "Phone", "Grand Total", "Paid", "Balance"],
+                    [150, 130, 110, 240, 180, 160, 140, 140])
     old_tree.tag_configure("due", foreground=RED)
     pending_lbl = tk.Label(old_page, text="", bg=GREY_BG, fg=RED, font=("Segoe UI", 12, "bold"))
     pending_lbl.pack(anchor="e")
@@ -601,14 +648,18 @@ def run_app():
     def refresh_old():
         old_tree.delete(*old_tree.get_children())
         q, bn = o_search.get().strip(), o_billno.get().strip()
+        frm, to = o_from.get().strip(), o_to.get().strip()
         rows = db.conn.execute(
-            "SELECT * FROM bills WHERE (client LIKE ? OR phone LIKE ?) AND bill_no LIKE ? ORDER BY id DESC",
-            (f"%{q}%", f"%{q}%", f"%{bn}%")).fetchall()
+            "SELECT * FROM bills WHERE (client LIKE ? OR phone LIKE ? OR CAST(client_id AS TEXT) LIKE ?) AND bill_no LIKE ? ORDER BY id DESC",
+            (f"%{q}%", f"%{q}%", f"%{q.lstrip('Cc-')}%", f"%{bn}%")).fetchall()
+        if frm or to:
+            rows = [r for r in rows if (not frm or bill_date_iso(r["bill_date"]) >= frm)
+                    and (not to or bill_date_iso(r["bill_date"]) <= to)]
         total_pending = 0
         for r in rows:
             total_pending += max(r["balance"], 0)
             old_tree.insert("", "end", iid=str(r["id"]),
-                            values=(r["bill_no"], r["bill_date"], r["client"], r["phone"],
+                            values=(r["bill_no"], r["bill_date"], db.client_code(r["client_id"]), r["client"], r["phone"],
                                     money(r["grand"]), money(r["paid"]),
                                     money(r["balance"]) if r["balance"] else "—"),
                             tags=("due",) if r["balance"] > 0 else ())
@@ -616,6 +667,8 @@ def run_app():
 
     o_search.bind("<KeyRelease>", lambda _e: refresh_old())
     o_billno.bind("<KeyRelease>", lambda _e: refresh_old())
+    o_from.bind("<KeyRelease>", lambda _e: refresh_old())
+    o_to.bind("<KeyRelease>", lambda _e: refresh_old())
 
     def selected_bill():
         sel = old_tree.selection()
@@ -646,6 +699,36 @@ def run_app():
     btns = tk.Frame(old_page, bg=GREY_BG); btns.pack(fill="x", pady=6)
     tk.Button(btns, text="Open Selected Bill", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
               command=open_old).pack(side="left", padx=3, ipady=4, ipadx=12)
+    def client_balances():
+        win = tk.Toplevel(root)
+        win.title("Client Balances - Total Remaining Per Client")
+        win.geometry("760x460")
+        cols = ["Client ID", "Client Name", "Phone", "Total Bills", "Total Remaining (PKR)"]
+        t = ttk.Treeview(win, columns=cols, show="headings", height=14)
+        for c, w in zip(cols, [110, 240, 180, 110, 200]):
+            t.heading(c, text=c); t.column(c, width=w, anchor="center" if c != "Client Name" else "w")
+        t.tag_configure("due", foreground=RED)
+        rows = db.conn.execute(
+            "SELECT c.id, c.name, c.phone, COUNT(b.id) AS n,"
+            " (SELECT balance FROM bills WHERE client_id=c.id ORDER BY id DESC LIMIT 1) AS remaining"
+            " FROM clients c LEFT JOIN bills b ON b.client_id=c.id GROUP BY c.id ORDER BY remaining DESC").fetchall()
+        for r in rows:
+            rem = r["remaining"] or 0
+            t.insert("", "end", values=(db.client_code(r["id"]), r["name"], r["phone"] or "",
+                                         r["n"], money(rem)), tags=("due",) if rem > 0 else ())
+        t.pack(fill="both", expand=True, padx=10, pady=10)
+        tk.Label(win, text="Double-click a client to see only that client's bills.",
+                 font=("Segoe UI", 10)).pack(pady=(0, 10))
+        def pick(_e):
+            sel = t.selection()
+            if sel:
+                vals = t.item(sel[0], "values")
+                o_search.delete(0, "end"); o_search.insert(0, vals[1])
+                refresh_old(); win.destroy()
+        t.bind("<Double-1>", pick)
+
+    tk.Button(btns, text="Client Balances", font=("Segoe UI", 12, "bold"),
+              command=client_balances).pack(side="left", padx=3, ipady=4, ipadx=12)
     tk.Button(btns, text="Reprint Bill", font=("Segoe UI", 12),
               command=lambda: (lambda bi: print_bill(bi[1], bi[0]) if bi[0] else None)(selected_bill())
               ).pack(side="left", padx=3, ipady=4, ipadx=12)
