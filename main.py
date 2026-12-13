@@ -241,7 +241,7 @@ def run_app():
         style.theme_use("clam")
     except tk.TclError:
         pass
-    style.configure("Treeview", font=("Segoe UI", 11), rowheight=26)
+    style.configure("Treeview", font=("Segoe UI", 11), rowheight=24)
     style.configure("Treeview.Heading", font=("Segoe UI", 11, "bold"))
     style.configure("TButton", font=("Segoe UI", 11), padding=6)
     style.configure("Primary.TButton", font=("Segoe UI", 11, "bold"))
@@ -288,7 +288,7 @@ def run_app():
         return f, e
 
     def tree(parent, cols, widths):
-        t = ttk.Treeview(parent, columns=cols, show="headings", height=15)
+        t = ttk.Treeview(parent, columns=cols, show="headings", height=8)
         for c, w in zip(cols, widths):
             t.heading(c, text=c)
             t.column(c, width=w, anchor="center" if c != cols[0] else "w")
