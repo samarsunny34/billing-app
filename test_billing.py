@@ -15,6 +15,7 @@ def test_previous_balance_and_stock():
         assert db.previous_balance("Ahmed Ali","0300")==540
         assert db.conn.execute("SELECT stock FROM items").fetchone()[0]==98
         assert db.next_bill_no()=="BILL-000002"
+        db.conn.close()
 
 def test_pdf():
     with tempfile.TemporaryDirectory() as d:
