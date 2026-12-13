@@ -232,7 +232,8 @@ def run_app():
     db = DB()
     root = tk.Tk()
     root.title("Billing App for Shops — by Samar Sunny")
-    root.geometry("1280x820")
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    root.geometry(f"{min(1280, sw)}x{min(820, sh - 60)}")
     root.minsize(1050, 680)
     root.configure(bg=GREY_BG)
 
@@ -288,7 +289,8 @@ def run_app():
         return f, e
 
     def tree(parent, cols, widths):
-        t = ttk.Treeview(parent, columns=cols, show="headings", height=8)
+        rows = max(4, min(12, (root.winfo_screenheight() - 560) // 26))
+        t = ttk.Treeview(parent, columns=cols, show="headings", height=rows)
         for c, w in zip(cols, widths):
             t.heading(c, text=c)
             t.column(c, width=w, anchor="center" if c != cols[0] else "w")
