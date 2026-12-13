@@ -285,11 +285,11 @@ def run_app():
         f = tk.Frame(parent, bg=GREY_BG)
         tk.Label(f, text=label, bg=GREY_BG, font=("Segoe UI", 11, "bold")).pack()
         e = tk.Entry(f, font=("Segoe UI", 12), width=width)
-        e.pack(fill="x", ipady=5)
+        e.pack(fill="x", ipady=3)
         return f, e
 
     def tree(parent, cols, widths):
-        rows = max(4, min(12, (root.winfo_screenheight() - 660) // 26))
+        rows = max(4, min(12, (root.winfo_screenheight() - 720) // 26))
         t = ttk.Treeview(parent, columns=cols, show="headings", height=rows)
         for c, w in zip(cols, widths):
             t.heading(c, text=c)
@@ -313,12 +313,12 @@ def run_app():
     f = tk.Frame(row, bg=GREY_BG)
     tk.Label(f, text="Item Name", bg=GREY_BG, font=("Segoe UI", 11, "bold")).pack()
     item_e = ttk.Combobox(f, font=("Segoe UI", 12))
-    item_e.pack(fill="x", ipady=5)
+    item_e.pack(fill="x", ipady=3)
     f.pack(side="left", expand=True, fill="x", padx=3)
     f, qty_e = field(row, "Qty"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, price_e = field(row, "Price (PKR)"); f.pack(side="left", expand=True, fill="x", padx=3)
     add_btn = tk.Button(row, text="+ Add Item", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"))
-    add_btn.pack(side="left", padx=3, pady=(22, 0), ipady=6, ipadx=14)
+    add_btn.pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=14)
 
     tf = tk.Frame(bill_page, bg=GREY_BG); tf.pack(fill="both", expand=True, pady=4)
     bill_tree = tree(tf, ["Item Name", "Quantity", "Price (PKR)", "Total (PKR)", "Page"], [520, 180, 180, 200, 90])
@@ -452,13 +452,13 @@ def run_app():
 
     btns = tk.Frame(bill_page, bg=GREY_BG); btns.pack(fill="x", pady=4)
     tk.Button(btns, text="Save Bill", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
-              command=save_bill).pack(side="left", padx=3, ipady=6, ipadx=16)
+              command=save_bill).pack(side="left", padx=3, ipady=4, ipadx=16)
     tk.Button(btns, text="Print Half A4 (A5)", font=("Segoe UI", 12),
-              command=lambda: print_bill()).pack(side="left", padx=3, ipady=6, ipadx=10)
+              command=lambda: print_bill()).pack(side="left", padx=3, ipady=4, ipadx=10)
     tk.Button(btns, text="Delete Selected Item", font=("Segoe UI", 12),
-              command=delete_selected).pack(side="left", padx=3, ipady=6, ipadx=10)
+              command=delete_selected).pack(side="left", padx=3, ipady=4, ipadx=10)
     tk.Button(btns, text="New Bill", font=("Segoe UI", 12),
-              command=clear_bill).pack(side="left", padx=3, ipady=6, ipadx=10)
+              command=clear_bill).pack(side="left", padx=3, ipady=4, ipadx=10)
     page_lbl = tk.Label(btns, text="Page 1", bg=GREY_BG, font=("Segoe UI", 11, "bold"))
     page_lbl.pack(side="right", padx=8)
 
@@ -468,7 +468,7 @@ def run_app():
         item_e.focus_set()
 
     tk.Button(btns, text="+ Add Page", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
-              command=add_page).pack(side="right", padx=3, ipady=6, ipadx=16)
+              command=add_page).pack(side="right", padx=3, ipady=4, ipadx=16)
 
     # ---------------- Saved Items page ----------------
     items_page = pages["Saved Items"]
@@ -477,7 +477,7 @@ def run_app():
     f, s_stock = field(row, "Qty in Stock"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, s_purchase = field(row, "Purchase Price (PKR)"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, s_sale = field(row, "Sale Price (PKR)"); f.pack(side="left", expand=True, fill="x", padx=3)
-    row = tk.Frame(items_page, bg=GREY_BG); row.pack(fill="x", pady=8)
+    row = tk.Frame(items_page, bg=GREY_BG); row.pack(fill="x", pady=4)
     f, s_search = field(row, "Search Item"); f.pack(side="left", expand=True, fill="x", padx=3)
     alert_lbl = tk.Label(items_page, text="", bg="#ffebee", fg=RED, font=("Segoe UI", 11, "bold"), anchor="w")
     tf = tk.Frame(items_page, bg=GREY_BG); tf.pack(fill="both", expand=True)
@@ -570,17 +570,17 @@ def run_app():
         messagebox.showinfo("Backup Data", f"Backup saved:\n{dest}")
 
     tk.Button(row, text="+ Save New Item", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
-              command=lambda: save_item(False)).pack(side="left", padx=3, pady=(22, 0), ipady=6, ipadx=12)
+              command=lambda: save_item(False)).pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=12)
     tk.Button(row, text="Update Selected Item", font=("Segoe UI", 12),
-              command=lambda: save_item(True)).pack(side="left", padx=3, pady=(22, 0), ipady=6, ipadx=10)
+              command=lambda: save_item(True)).pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=10)
     s_search.bind("<KeyRelease>", lambda _e: refresh_items())
     for e in (s_name, s_stock, s_purchase, s_sale):
         e.bind("<Return>", lambda _e: save_item(False))
     btns = tk.Frame(items_page, bg=GREY_BG); btns.pack(fill="x", pady=6)
     tk.Button(btns, text="Delete Selected Item", font=("Segoe UI", 12),
-              command=delete_item).pack(side="left", padx=3, ipady=6, ipadx=10)
+              command=delete_item).pack(side="left", padx=3, ipady=4, ipadx=10)
     tk.Button(btns, text="Backup Data", bg=GREEN, fg="white", font=("Segoe UI", 12, "bold"),
-              command=backup).pack(side="left", padx=3, ipady=6, ipadx=16)
+              command=backup).pack(side="left", padx=3, ipady=4, ipadx=16)
 
     # ---------------- Old Bills page ----------------
     old_page = pages["Old Bills"]
@@ -641,10 +641,10 @@ def run_app():
 
     btns = tk.Frame(old_page, bg=GREY_BG); btns.pack(fill="x", pady=6)
     tk.Button(btns, text="Open Selected Bill", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
-              command=open_old).pack(side="left", padx=3, ipady=6, ipadx=12)
+              command=open_old).pack(side="left", padx=3, ipady=4, ipadx=12)
     tk.Button(btns, text="Reprint Bill", font=("Segoe UI", 12),
               command=lambda: (lambda bi: print_bill(bi[1], bi[0]) if bi[0] else None)(selected_bill())
-              ).pack(side="left", padx=3, ipady=6, ipadx=12)
+              ).pack(side="left", padx=3, ipady=4, ipadx=12)
 
     # ---------------- Report page ----------------
     report_page = pages["Report"]
@@ -653,14 +653,14 @@ def run_app():
     f, r_to = field(row, "To Date (YYYY-MM-DD)"); f.pack(side="left", expand=True, fill="x", padx=3)
     r_from.insert(0, date.today().replace(day=1).isoformat())
     r_to.insert(0, date.today().isoformat())
-    cards = tk.Frame(report_page, bg=GREY_BG); cards.pack(fill="x", pady=12)
+    cards = tk.Frame(report_page, bg=GREY_BG); cards.pack(fill="x", pady=6)
     card_vars = {}
     for i, label in enumerate(["Total Sale", "Total Profit", "Cash Received", "Balance Pending", "Total Bills", "Items Sold"]):
         f = tk.Frame(cards, bg="white", bd=1, relief="solid")
         f.grid(row=i // 3, column=i % 3, sticky="nsew", padx=5, pady=5)
         tk.Label(f, text=label, bg="white", fg="#666666", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=12, pady=(8, 0))
         v = tk.StringVar(value="0")
-        tk.Label(f, textvariable=v, bg="white", fg=NAVY, font=("Segoe UI", 17, "bold")).pack(anchor="w", padx=12, pady=(0, 10))
+        tk.Label(f, textvariable=v, bg="white", fg=NAVY, font=("Segoe UI", 15, "bold")).pack(anchor="w", padx=12, pady=(0, 6))
         card_vars[label] = v
     for c in range(3):
         cards.columnconfigure(c, weight=1)
@@ -703,7 +703,7 @@ def run_app():
                                                   money(a[2]) if db.get("show_profit") == "1" else "—"))
 
     tk.Button(row, text="Show Report", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
-              command=refresh_report).pack(side="left", padx=3, pady=(22, 0), ipady=6, ipadx=14)
+              command=refresh_report).pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=14)
 
     # ---------------- Settings page ----------------
     set_page = pages["Settings"]
@@ -762,11 +762,11 @@ def run_app():
 
     btns = tk.Frame(left, bg=GREY_BG); btns.pack(anchor="w", pady=10)
     tk.Button(btns, text="Save Settings", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
-              command=save_settings).pack(side="left", padx=3, ipady=6, ipadx=14)
+              command=save_settings).pack(side="left", padx=3, ipady=4, ipadx=14)
     tk.Button(btns, text="Backup Data", bg=GREEN, fg="white", font=("Segoe UI", 12, "bold"),
-              command=backup).pack(side="left", padx=3, ipady=6, ipadx=14)
+              command=backup).pack(side="left", padx=3, ipady=4, ipadx=14)
     tk.Button(btns, text="Load Sample Items", font=("Segoe UI", 12),
-              command=load_sample).pack(side="left", padx=3, ipady=6, ipadx=10)
+              command=load_sample).pack(side="left", padx=3, ipady=4, ipadx=10)
 
     refreshers = {"Bill": refresh_bill, "Saved Items": refresh_items, "Old Bills": refresh_old,
                   "Report": refresh_report, "Settings": refresh_settings}
