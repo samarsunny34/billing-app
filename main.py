@@ -249,8 +249,8 @@ def run_app():
 
     header = tk.Frame(root, bg=NAVY)
     header.pack(fill="x")
-    shop_title = tk.Label(header, text="", bg=NAVY, fg="white", font=("Segoe UI", 20, "bold"))
-    shop_title.pack(side="left", padx=16, pady=10)
+    shop_title = tk.Label(header, text="", bg=NAVY, fg="white", font=("Segoe UI", 17, "bold"))
+    shop_title.pack(side="left", padx=16, pady=5)
     shop_phone_lbl = tk.Label(header, text="", bg=NAVY, fg="white", font=("Segoe UI", 11))
     shop_phone_lbl.pack(side="right", padx=16)
 
@@ -289,7 +289,7 @@ def run_app():
         return f, e
 
     def tree(parent, cols, widths):
-        rows = max(4, min(12, (root.winfo_screenheight() - 560) // 26))
+        rows = max(4, min(12, (root.winfo_screenheight() - 660) // 26))
         t = ttk.Treeview(parent, columns=cols, show="headings", height=rows)
         for c, w in zip(cols, widths):
             t.heading(c, text=c)
@@ -660,7 +660,7 @@ def run_app():
         f.grid(row=i // 3, column=i % 3, sticky="nsew", padx=5, pady=5)
         tk.Label(f, text=label, bg="white", fg="#666666", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=12, pady=(8, 0))
         v = tk.StringVar(value="0")
-        tk.Label(f, textvariable=v, bg="white", fg=NAVY, font=("Segoe UI", 20, "bold")).pack(anchor="w", padx=12, pady=(0, 10))
+        tk.Label(f, textvariable=v, bg="white", fg=NAVY, font=("Segoe UI", 17, "bold")).pack(anchor="w", padx=12, pady=(0, 10))
         card_vars[label] = v
     for c in range(3):
         cards.columnconfigure(c, weight=1)
@@ -719,8 +719,8 @@ def run_app():
 
     set_entries = {}
     for label, key in [("Shop Name", "shop_name"), ("Shop Phone", "shop_phone"), ("Shop Address", "shop_address")]:
-        tk.Label(left, text=label, bg=GREY_BG, font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(10, 2))
-        e = tk.Entry(left, font=("Segoe UI", 12), width=52); e.pack(anchor="w", ipady=5)
+        tk.Label(left, text=label, bg=GREY_BG, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(6, 1))
+        e = tk.Entry(left, font=("Segoe UI", 11), width=52); e.pack(anchor="w", ipady=3)
         set_entries[key] = e
     toggles = {}
     for label, desc, key in [
@@ -730,12 +730,12 @@ def run_app():
     ]:
         v = tk.BooleanVar()
         tk.Checkbutton(left, text=label, variable=v, bg=GREY_BG,
-                       font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(14, 0))
+                       font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(8, 0))
         tk.Label(left, text=desc, bg=GREY_BG, fg="#666666", font=("Segoe UI", 10)).pack(anchor="w", padx=24)
         toggles[key] = v
     tk.Label(left, text="Low Stock Alert When Qty Is Or Less", bg=GREY_BG,
-             font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(14, 2))
-    low_e = tk.Entry(left, font=("Segoe UI", 12), width=16); low_e.pack(anchor="w", ipady=5)
+             font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(8, 1))
+    low_e = tk.Entry(left, font=("Segoe UI", 11), width=16); low_e.pack(anchor="w", ipady=3)
 
     def refresh_settings():
         for key, e in set_entries.items():
@@ -760,7 +760,7 @@ def run_app():
         db.conn.commit(); refresh_items(); refresh_bill()
         messagebox.showinfo("Sample Items", "Sample items loaded. Delete them anytime from Saved Items.")
 
-    btns = tk.Frame(left, bg=GREY_BG); btns.pack(anchor="w", pady=18)
+    btns = tk.Frame(left, bg=GREY_BG); btns.pack(anchor="w", pady=10)
     tk.Button(btns, text="Save Settings", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
               command=save_settings).pack(side="left", padx=3, ipady=6, ipadx=14)
     tk.Button(btns, text="Backup Data", bg=GREEN, fg="white", font=("Segoe UI", 12, "bold"),
