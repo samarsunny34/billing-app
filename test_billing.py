@@ -1,5 +1,5 @@
 import os, tempfile
-from main import DB, compute_totals, make_pdf
+from main import DB, compute_totals, latest_pending, make_pdf
 
 def test_totals():
     items=[{"name":"Sugar","qty":2,"price":120},{"name":"Tea","qty":1,"price":450}]
@@ -25,3 +25,110 @@ def test_pdf():
                   "subtotal":240,"discount":0,"previous":0,"grand":240,"paid":240,"balance":0},
                  [{"name":"Sugar","qty":2,"price":120}])
         assert open(p,"rb").read(4)==b"%PDF"
+
+def test_same_name_different_phone_are_separate_clients():
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        item=[{"name":"Sugar","qty":1,"price":100}]
+        db.save_bill("BILL-000001","13 Dec 2026","Ahmed","03001111111",item,0,0,0)
+        db.save_bill("BILL-000002","14 Dec 2026","Ahmed","03212222222",item,0,0,0)
+        clients=db.conn.execute("SELECT id,phone FROM clients ORDER BY id").fetchall()
+        assert [(c[0],c[1]) for c in clients]==[(1,"03001111111"),(2,"03212222222")]
+        assert db.previous_balance("Ahmed","03212222222")==100
+        db.conn.close()
+
+def test_latest_pending_counts_each_client_once():
+    bills=[{"id":1,"client_id":1,"client":"Ahmed","phone":"0300","balance":100},
+           {"id":2,"client_id":1,"client":"Ahmed","phone":"0300","balance":200},
+           {"id":3,"client_id":2,"client":"Bilal","phone":"0321","balance":50}]
+    assert latest_pending(bills)==250
+
+import sqlite3
+import pytest
+from main import add_scanned_item, looks_like_barcode, normalize_barcode, report_profit
+
+def test_barcode_lookup_search_and_duplicate_blocked():
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        db.add_item("Soap Lifebuoy",1500,48,60,barcode="8964001234567")
+        db.add_item("Loose Sugar",100,100,120)  # no barcode is fine
+        db.add_item("Loose Rice",100,175,210)   # second empty barcode also fine
+        assert db.find_item_by_barcode("8964001234567")["name"]=="Soap Lifebuoy"
+        assert db.find_item_by_barcode(" 8964001234567 ")["sale"]==60
+        assert [r["name"] for r in db.search_items("8964001234567")]==["Soap Lifebuoy"]
+        assert [r["name"] for r in db.search_items("soap")]==["Soap Lifebuoy"]
+        with pytest.raises(ValueError, match="already saved for 'Soap Lifebuoy'"):
+            db.add_item("Other Soap",10,40,50,barcode="8964001234567")
+        # updating the same item keeping its barcode is allowed
+        row=db.find_item_by_barcode("8964001234567")
+        db.update_item(row["id"],"Soap Lifebuoy",1400,48,65,barcode="8964001234567")
+        assert db.find_item_by_barcode("8964001234567")["sale"]==65
+        db.conn.close()
+
+def test_repeat_scan_increments_qty_not_duplicate_line():
+    saved={"name":"Soap Lifebuoy","sale":60,"purchase":48}
+    bill=[]
+    line,new=add_scanned_item(bill,saved)
+    assert new and line["qty"]==1 and line["price"]==60
+    line,new=add_scanned_item(bill,saved)
+    assert not new and len(bill)==1 and bill[0]["qty"]==2
+    add_scanned_item(bill,{"name":"Tea","sale":450,"purchase":380})
+    assert len(bill)==2
+
+def test_unknown_barcode_then_saved_and_scannable():
+    assert looks_like_barcode("8964001234567")
+    assert not looks_like_barcode("Sugar 1kg")
+    assert normalize_barcode(" 8964 0012 ")=="89640012"
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        assert db.find_item_by_barcode("8964009999999") is None  # unknown scan
+        # inline flow: name+price entered, saved with that barcode, billed
+        db.add_item("New Biscuits",0,0,100,barcode="8964009999999")
+        saved=db.find_item_by_barcode("8964009999999")
+        bill=[]; add_scanned_item(bill,dict(saved))
+        assert bill[0]=={"name":"New Biscuits","qty":1,"price":100.0,"purchase":0.0,"page":1}
+        db.conn.close()
+
+def test_old_db_without_barcode_migrates_without_data_loss():
+    with tempfile.TemporaryDirectory() as d:
+        p=os.path.join(d,"billing_data.db")
+        c=sqlite3.connect(p)
+        c.executescript("""
+            CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE COLLATE NOCASE, stock REAL DEFAULT 0,
+                purchase REAL DEFAULT 0, sale REAL DEFAULT 0);
+            CREATE TABLE bills(id INTEGER PRIMARY KEY AUTOINCREMENT, bill_no TEXT,
+                bill_date TEXT, client TEXT, phone TEXT, subtotal REAL, discount REAL,
+                previous REAL, grand REAL, paid REAL, balance REAL);
+            INSERT INTO items(name,stock,purchase,sale) VALUES('Sugar 1kg',50,100,120);
+            INSERT INTO bills(bill_no,bill_date,client,phone,subtotal,discount,previous,grand,paid,balance)
+                VALUES('BILL-000001','13 Dec 2026','Ahmed','0300',240,0,0,240,100,140);
+        """); c.commit(); c.close()
+        db=DB(p)  # opening with new code upgrades in place
+        cols=[r[1] for r in db.conn.execute("PRAGMA table_info(items)")]
+        assert "barcode" in cols
+        assert db.conn.execute("SELECT name,stock,barcode FROM items").fetchone()[:]==("Sugar 1kg",50.0,"")
+        assert db.conn.execute("SELECT COUNT(*) FROM bills").fetchone()[0]==1
+        db.add_item("Soap",10,48,60,barcode="1234567890123")
+        assert db.find_item_by_barcode("1234567890123")["name"]=="Soap"
+        db.conn.close()
+
+def test_report_total_profit_unaffected_by_saved_items_column_removal():
+    rows=[{"name":"Sugar","qty":2,"price":120,"purchase":100},
+          {"name":"Tea","qty":1,"price":450,"purchase":380}]
+    assert report_profit(rows)==110
+    src=open(os.path.join(os.path.dirname(__file__),"main.py")).read()
+    assert "Profit / Item" not in src and "show_profit" not in src
+    assert "Total Profit" in src  # dashboard/report keeps total profit
+
+def test_old_bills_search_by_client_code():
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        item=[{"name":"Sugar","qty":1,"price":100}]
+        db.save_bill("BILL-000001","13 Dec 2026","Ahmed","03001111111",item,0,0,0)
+        db.save_bill("BILL-000002","14 Dec 2026","Bilal","03212222222",item,0,0,0)
+        assert [r["bill_no"] for r in db.search_bills("C-0001")]==["BILL-000001"]
+        assert [r["bill_no"] for r in db.search_bills("c-0002")]==["BILL-000002"]
+        assert [r["bill_no"] for r in db.search_bills("Bilal")]==["BILL-000002"]
+        db.conn.close()

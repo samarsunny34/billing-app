@@ -52,6 +52,49 @@ def compute_totals(items, discount=0, previous=0, paid=0):
     return subtotal, grand, balance
 
 
+def normalize_barcode(code):
+    """Scanners type the code then Enter. Keep it as one clean token."""
+    return "".join(str(code or "").split()).strip()
+
+
+def looks_like_barcode(text):
+    raw = str(text or "").strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return False  # item names have spaces; a scan never does
+    return len(raw) >= 6 and raw.isalnum() and sum(ch.isdigit() for ch in raw) >= 6
+
+
+def add_scanned_item(bill_items, saved, qty=1, page=1):
+    """Add a scanned saved item to the bill. Scanning it again only
+    increases the quantity on the same line (no duplicate line)."""
+    qty = num(qty) or 1
+    for line in bill_items:
+        if line["name"].strip().lower() == str(saved["name"]).strip().lower():
+            line["qty"] = num(line["qty"]) + qty
+            return line, False
+    line = {"name": saved["name"], "qty": qty, "price": num(saved["sale"]),
+            "purchase": num(saved["purchase"]), "page": page}
+    bill_items.append(line)
+    return line, True
+
+
+def report_profit(bill_item_rows):
+    """Total profit for the Report/dashboard page."""
+    return sum((num(i["price"]) - num(i["purchase"])) * num(i["qty"])
+               for i in bill_item_rows)
+
+
+def latest_pending(bills):
+    """Total still owed: each bill's balance already includes the previous
+    balance, so count only the latest bill per client, never the sum."""
+    latest = {}
+    for b in bills:
+        key = b["client_id"] if b["client_id"] else (b["client"], b["phone"])
+        if key not in latest or b["id"] > latest[key]["id"]:
+            latest[key] = b
+    return sum(max(b["balance"], 0) for b in latest.values())
+
+
 class DB:
     def __init__(self, path=DB_PATH):
         self.conn = sqlite3.connect(path)
@@ -65,7 +108,8 @@ class DB:
             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
             CREATE TABLE IF NOT EXISTS items(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE COLLATE NOCASE,
-                stock REAL DEFAULT 0, purchase REAL DEFAULT 0, sale REAL DEFAULT 0);
+                stock REAL DEFAULT 0, purchase REAL DEFAULT 0, sale REAL DEFAULT 0,
+                barcode TEXT DEFAULT '');
             CREATE TABLE IF NOT EXISTS bills(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, bill_no TEXT, bill_date TEXT,
                 client TEXT, phone TEXT, subtotal REAL, discount REAL, previous REAL,
@@ -79,9 +123,19 @@ class DB:
         )
         defaults = {
             "shop_name": "My Shop", "shop_phone": "", "shop_address": "",
-            "show_purchase": "0", "show_profit": "0", "reduce_stock": "1",
+            "show_purchase": "0", "reduce_stock": "1",
             "low_stock": "20", "next_bill": "1",
         }
+        # Migration: old databases (beside the old exe) have no barcode
+        # column. Add it in place so every saved item/bill is preserved.
+        item_cols = [r[1] for r in c.execute("PRAGMA table_info(items)")]
+        if "barcode" not in item_cols:
+            c.execute("ALTER TABLE items ADD COLUMN barcode TEXT DEFAULT ''")
+        c.execute("UPDATE items SET barcode='' WHERE barcode IS NULL")
+        # One barcode = one item. Empty barcodes (loose items) are exempt.
+        c.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_items_barcode"
+            " ON items(barcode) WHERE barcode <> ''")
         cols = [r[1] for r in c.execute("PRAGMA table_info(bills)")]
         if "client_id" not in cols:
             c.execute("ALTER TABLE bills ADD COLUMN client_id INTEGER")
@@ -103,19 +157,82 @@ class DB:
         )
         self.conn.commit()
 
+    # ----- saved items / barcode -----
+    def find_item_by_barcode(self, code):
+        code = normalize_barcode(code)
+        if not code:
+            return None
+        return self.conn.execute(
+            "SELECT * FROM items WHERE barcode=? LIMIT 1", (code,)).fetchone()
+
+    def search_items(self, query=""):
+        q = str(query or "").strip()
+        return self.conn.execute(
+            "SELECT * FROM items WHERE name LIKE ? OR barcode LIKE ? ORDER BY name",
+            (f"%{q}%", f"%{normalize_barcode(q)}%")).fetchall()
+
+    def _check_barcode_free(self, barcode, exclude_id=None):
+        barcode = normalize_barcode(barcode)
+        if not barcode:
+            return ""
+        row = self.find_item_by_barcode(barcode)
+        if row is not None and (exclude_id is None or int(row["id"]) != int(exclude_id)):
+            raise ValueError(
+                f"Barcode {barcode} is already saved for '{row['name']}'. "
+                "One barcode can belong to only one item.")
+        return barcode
+
+    def add_item(self, name, stock=0, purchase=0, sale=0, barcode=""):
+        name = str(name or "").strip()
+        if not name:
+            raise ValueError("Write item name first.")
+        barcode = self._check_barcode_free(barcode)
+        try:
+            cur = self.conn.execute(
+                "INSERT INTO items(name,stock,purchase,sale,barcode) VALUES(?,?,?,?,?)",
+                (name, num(stock), num(purchase), num(sale), barcode))
+        except sqlite3.IntegrityError:
+            raise ValueError("This item name or barcode already exists. Use Update Selected Item.")
+        self.conn.commit()
+        return cur.lastrowid
+
+    def update_item(self, item_id, name, stock=0, purchase=0, sale=0, barcode=""):
+        name = str(name or "").strip()
+        if not name:
+            raise ValueError("Write item name first.")
+        barcode = self._check_barcode_free(barcode, exclude_id=item_id)
+        try:
+            self.conn.execute(
+                "UPDATE items SET name=?,stock=?,purchase=?,sale=?,barcode=? WHERE id=?",
+                (name, num(stock), num(purchase), num(sale), barcode, item_id))
+        except sqlite3.IntegrityError:
+            raise ValueError("This item name or barcode already exists on another item.")
+        self.conn.commit()
+
     def next_bill_no(self):
         return f"BILL-{int(self.get('next_bill', '1')):06d}"
 
     def find_client(self, client="", phone=""):
-        row = None
-        if phone.strip() and phone.strip() not in ("0", "00", "000", "0000"):
+        phone = phone.strip()
+        if phone and phone not in ("0", "00", "000", "0000"):
             row = self.conn.execute(
-                "SELECT * FROM clients WHERE phone=? ORDER BY id LIMIT 1", (phone.strip(),)).fetchone()
-        if row is None and client.strip():
-            row = self.conn.execute(
+                "SELECT * FROM clients WHERE phone=? ORDER BY id LIMIT 1", (phone,)).fetchone()
+            if row is not None:
+                return row
+            # A real phone that matches nobody is a different person, even
+            # with the same name. Only adopt a same-name client who has no
+            # phone yet, so two Ahmeds never merge into one ID/balance.
+            if client.strip():
+                return self.conn.execute(
+                    "SELECT * FROM clients WHERE name=? COLLATE NOCASE"
+                    " AND (phone IS NULL OR TRIM(phone)='') ORDER BY id LIMIT 1",
+                    (client.strip(),)).fetchone()
+            return None
+        if client.strip():
+            return self.conn.execute(
                 "SELECT * FROM clients WHERE name=? COLLATE NOCASE ORDER BY id LIMIT 1",
                 (client.strip(),)).fetchone()
-        return row
+        return None
 
     def find_or_create_client(self, client="", phone="", commit=True):
         row = self.find_client(client, phone)
@@ -130,6 +247,14 @@ class DB:
         if commit:
             self.conn.commit()
         return cur.lastrowid
+
+    def search_bills(self, query="", bill_no=""):
+        q, bn = str(query or "").strip(), str(bill_no or "").strip()
+        code = q[2:] if q[:2].lower() == "c-" else ""
+        return self.conn.execute(
+            "SELECT * FROM bills WHERE (client LIKE ? OR phone LIKE ? OR client_id=?)"
+            " AND bill_no LIKE ? ORDER BY id DESC",
+            (f"%{q}%", f"%{q}%", int(code) if code.isdigit() else -1, f"%{bn}%")).fetchall()
 
     def client_code(self, client_id):
         return f"C-{int(client_id):04d}" if client_id else ""
@@ -328,9 +453,16 @@ def run_app():
     def tree(parent, cols, widths):
         rows = max(3, min(10, (root.winfo_screenheight() - 780) // 26))
         t = ttk.Treeview(parent, columns=cols, show="headings", height=rows)
+        # Scale columns down on smaller screens so the last column and
+        # buttons never get cut off (checked at 1024 and 1280 wide).
+        available = max(700, min(root.winfo_screenwidth(), 1280) - 70)
+        if sum(widths) > available:
+            scale = available / sum(widths)
+            widths = [max(70, int(w * scale)) for w in widths]
         for c, w in zip(cols, widths):
             t.heading(c, text=c)
-            t.column(c, width=w, anchor="center" if c != cols[0] else "w")
+            t.column(c, width=w, minwidth=60, stretch=True,
+                     anchor="center" if c != cols[0] else "w")
         sb = ttk.Scrollbar(parent, orient="vertical", command=t.yview)
         t.configure(yscrollcommand=sb.set)
         t.pack(side="left", fill="both", expand=True)
@@ -358,6 +490,9 @@ def run_app():
     f, price_e = field(row, "Price (PKR)"); f.pack(side="left", expand=True, fill="x", padx=3)
     add_btn = tk.Button(row, text="+ Add Item", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"))
     add_btn.pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=14)
+    scan_lbl = tk.Label(bill_page, bg=GREY_BG, fg=NAVY, font=("Segoe UI", 10, "bold"), anchor="w",
+                        text="Barcode: click Item Name box and scan (or type the barcode number and press Enter).")
+    scan_lbl.pack(fill="x", padx=4)
 
     tf_bill = tk.Frame(bill_page, bg=GREY_BG); tf_bill.pack(fill="both", expand=True, pady=4)
     bill_tree = tree(tf_bill, ["Item Name", "Quantity", "Price (PKR)", "Total (PKR)", "Page"], [520, 180, 180, 200, 90])
@@ -369,7 +504,7 @@ def run_app():
         f = tk.Frame(summary, bg="white"); f.pack(side="left", expand=True, fill="x", padx=6, pady=6)
         tk.Label(f, text=label, bg="white", font=("Segoe UI", 10, "bold")).pack()
         if label in ("Discount", "Previous Balance", "Amount Paid"):
-            e = tk.Entry(f, font=("Segoe UI", 12, "bold"), justify="center"); e.insert(0, "0"); e.pack(fill="x", ipady=4)
+            e = tk.Entry(f, font=("Segoe UI", 12, "bold"), justify="center", width=10); e.insert(0, "0"); e.pack(fill="x", ipady=4)
             sum_vars[label] = e
         else:
             v = tk.StringVar(value="0 PKR")
@@ -378,7 +513,7 @@ def run_app():
             sum_vars[label] = v
 
     bill_items = []
-    state = {"page": 1, "saved_id": None}
+    state = {"page": 1, "saved_id": None, "pending_barcode": ""}
 
     def bill_totals():
         return compute_totals(bill_items, num(sum_vars["Discount"].get()),
@@ -398,19 +533,71 @@ def run_app():
 
     def fill_price(_=None):
         row = db.conn.execute("SELECT sale FROM items WHERE name=? COLLATE NOCASE", (item_e.get().strip(),)).fetchone()
+        if row is None:
+            row = db.find_item_by_barcode(item_e.get())
         if row:
             price_e.delete(0, "end"); price_e.insert(0, money(row["sale"]))
 
+    def clear_add_row():
+        item_e.delete(0, "end"); qty_e.delete(0, "end"); price_e.delete(0, "end")
+        refresh_bill(); item_e.focus_set()
+
     def add_item(_=None):
         name, qty, price = item_e.get().strip(), num(qty_e.get()), num(price_e.get())
+
+        # 1) A scan (or typed barcode + Enter) of a saved item.
+        saved = db.find_item_by_barcode(name)
+        if saved is not None:
+            line, _new = add_scanned_item(bill_items, dict(saved),
+                                          qty=qty if qty > 0 else 1, page=state["page"])
+            state["pending_barcode"] = ""
+            scan_lbl.config(fg=GREEN, text=f"Scanned: {line['name']}  x  {money(line['qty'])}"
+                                           "   — scan again to add one more.")
+            clear_add_row()
+            return
+
+        # 2) Finishing an unknown barcode: name + price typed inline,
+        #    save it as a new saved item with that barcode, then bill it.
+        if state["pending_barcode"]:
+            if not name or price <= 0:
+                scan_lbl.config(fg=RED, text=f"New barcode {state['pending_barcode']}: "
+                                             "write item name and sale price, then press Enter.")
+                item_e.focus_set()
+                return
+            try:
+                db.add_item(name, stock=0, purchase=0, sale=price,
+                            barcode=state["pending_barcode"])
+            except ValueError as exc:
+                scan_lbl.config(fg=RED, text=str(exc))
+                return
+            saved = db.find_item_by_barcode(state["pending_barcode"])
+            line, _new = add_scanned_item(bill_items, dict(saved),
+                                          qty=qty if qty > 0 else 1, page=state["page"])
+            scan_lbl.config(fg=GREEN, text=f"Saved new item '{line['name']}' with barcode "
+                                           f"{state['pending_barcode']} and added to bill.")
+            state["pending_barcode"] = ""
+            clear_add_row()
+            return
+
+        # 3) Unknown barcode scanned: ask inline (no popup) for name/price.
+        if looks_like_barcode(name) and price <= 0:
+            state["pending_barcode"] = normalize_barcode(name)
+            scan_lbl.config(fg=RED, text=f"New barcode {state['pending_barcode']} is not saved yet. "
+                                         "Write item name and sale price above, then press Enter.")
+            item_e.delete(0, "end"); item_e.focus_set()
+            return
+
+        # 4) Normal manual add, exactly as before.
         if not name or qty <= 0:
-            messagebox.showwarning("Add Item", "Write item name and quantity first.")
+            scan_lbl.config(fg=RED, text="Write item name and quantity first, or scan a barcode.")
+            item_e.focus_set()
             return
         saved = db.conn.execute("SELECT purchase FROM items WHERE name=? COLLATE NOCASE", (name,)).fetchone()
         bill_items.append({"name": name, "qty": qty, "price": price,
                            "purchase": saved["purchase"] if saved else 0, "page": state["page"]})
-        item_e.delete(0, "end"); qty_e.delete(0, "end"); price_e.delete(0, "end")
-        refresh_bill(); item_e.focus_set()
+        scan_lbl.config(fg=NAVY, text="Barcode: click Item Name box and scan "
+                                      "(or type the barcode number and press Enter).")
+        clear_add_row()
 
     add_btn.config(command=add_item)
     item_e.bind("<<ComboboxSelected>>", fill_price)
@@ -450,6 +637,9 @@ def run_app():
 
     def clear_bill():
         bill_items.clear(); state["page"] = 1; state["saved_id"] = None
+        state["pending_barcode"] = ""
+        scan_lbl.config(fg=NAVY, text="Barcode: click Item Name box and scan "
+                                      "(or type the barcode number and press Enter).")
         for e in (client_e, phone_e, item_e, qty_e, price_e):
             e.delete(0, "end")
         billno_e.delete(0, "end"); billno_e.insert(0, db.next_bill_no())
@@ -515,11 +705,15 @@ def run_app():
     items_page = pages["Saved Items"]
     row = tk.Frame(items_page, bg=GREY_BG); row.pack(fill="x")
     f, s_name = field(row, "Item Name"); f.pack(side="left", expand=True, fill="x", padx=3)
+    f, s_barcode = field(row, "Barcode (scan here)"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, s_stock = field(row, "Qty in Stock"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, s_purchase = field(row, "Purchase Price (PKR)"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, s_sale = field(row, "Sale Price (PKR)"); f.pack(side="left", expand=True, fill="x", padx=3)
     row = tk.Frame(items_page, bg=GREY_BG); row.pack(fill="x", pady=4)
-    f, s_search = field(row, "Search Item"); f.pack(side="left", expand=True, fill="x", padx=3)
+    f, s_search = field(row, "Search Item / Barcode"); f.pack(side="left", expand=True, fill="x", padx=3)
+    item_status_lbl = tk.Label(items_page, text="", bg=GREY_BG, fg=RED,
+                               font=("Segoe UI", 10, "bold"), anchor="w")
+    item_status_lbl.pack(fill="x", padx=4)
     alert_lbl = tk.Label(items_page, text="", bg="#ffebee", fg=RED, font=("Segoe UI", 11, "bold"), anchor="w")
     tf_items = tk.Frame(items_page, bg=GREY_BG); tf_items.pack(fill="both", expand=True)
     items_tree = None
@@ -528,27 +722,22 @@ def run_app():
         nonlocal items_tree
         for w in tf_items.winfo_children():
             w.destroy()
-        cols = ["Item Name", "Qty in Stock"]
-        widths = [520, 220]
+        # No per-item Profit column here: total profit lives on Report.
+        cols = ["Item Name", "Barcode", "Qty in Stock"]
+        widths = [420, 240, 180]
         if db.get("show_purchase") == "1":
-            cols.append("Purchase Price"); widths.append(220)
-        cols.append("Sale Price (PKR)"); widths.append(220)
-        if db.get("show_profit") == "1":
-            cols.append("Profit / Item"); widths.append(200)
+            cols.append("Purchase Price"); widths.append(200)
+        cols.append("Sale Price (PKR)"); widths.append(200)
         items_tree = tree(tf_items, cols, widths)
         items_tree.tag_configure("low", background="#ffebee", foreground=RED)
-        q = s_search.get().strip()
-        rows = db.conn.execute(
-            "SELECT * FROM items WHERE name LIKE ? ORDER BY name", (f"%{q}%",)).fetchall()
+        rows = db.search_items(s_search.get())
         threshold = num(db.get("low_stock", "20"))
         low = []
         for r in rows:
-            vals = [r["name"], money(r["stock"])]
+            vals = [r["name"], r["barcode"] or "", money(r["stock"])]
             if db.get("show_purchase") == "1":
                 vals.append(money(r["purchase"]))
             vals.append(money(r["sale"]))
-            if db.get("show_profit") == "1":
-                vals.append(money(r["sale"] - r["purchase"]))
             is_low = r["stock"] <= threshold
             if is_low:
                 low.append(f"{r['name']} ({money(r['stock'])} left)")
@@ -567,33 +756,58 @@ def run_app():
             return
         r = db.conn.execute("SELECT * FROM items WHERE id=?", (sel[0],)).fetchone()
         if r:
-            for e, v in [(s_name, r["name"]), (s_stock, money(r["stock"])),
+            for e, v in [(s_name, r["name"]), (s_barcode, r["barcode"] or ""),
+                         (s_stock, money(r["stock"])),
                          (s_purchase, money(r["purchase"])), (s_sale, money(r["sale"]))]:
                 e.delete(0, "end"); e.insert(0, v)
 
     def save_item(update=False):
         name = s_name.get().strip()
         if not name:
-            messagebox.showwarning("Saved Items", "Write item name first.")
+            item_status_lbl.config(text="Write item name first.")
+            s_name.focus_set()
             return
-        vals = (name, num(s_stock.get()), num(s_purchase.get()), num(s_sale.get()))
         try:
             if update:
                 sel = items_tree.selection()
                 if not sel:
-                    messagebox.showwarning("Saved Items", "Select an item from the list first.")
+                    item_status_lbl.config(text="Select an item from the list first, then press Update.")
                     return
-                db.conn.execute("UPDATE items SET name=?,stock=?,purchase=?,sale=? WHERE id=?",
-                                vals + (sel[0],))
+                db.update_item(sel[0], name, s_stock.get(), s_purchase.get(),
+                               s_sale.get(), s_barcode.get())
             else:
-                db.conn.execute("INSERT INTO items(name,stock,purchase,sale) VALUES(?,?,?,?)", vals)
-            db.conn.commit()
-        except sqlite3.IntegrityError:
-            messagebox.showwarning("Saved Items", "This item name already exists. Use Update Selected Item.")
+                db.add_item(name, s_stock.get(), s_purchase.get(),
+                            s_sale.get(), s_barcode.get())
+        except ValueError as exc:
+            # Inline message, no popup (duplicate name/barcode etc.).
+            item_status_lbl.config(text=str(exc))
             return
-        for e in (s_name, s_stock, s_purchase, s_sale):
+        item_status_lbl.config(text="")
+        for e in (s_name, s_barcode, s_stock, s_purchase, s_sale):
             e.delete(0, "end")
         refresh_items(); refresh_bill(); s_name.focus_set()
+
+    def scan_into_saved(_=None):
+        """Enter in the Barcode box: a known barcode loads that item for
+        editing; a new one just moves on so the form can be completed."""
+        row = db.find_item_by_barcode(s_barcode.get())
+        if row is not None and s_name.get().strip().lower() in ("", row["name"].lower()):
+            for e, v in [(s_name, row["name"]), (s_stock, money(row["stock"])),
+                         (s_purchase, money(row["purchase"])), (s_sale, money(row["sale"]))]:
+                e.delete(0, "end"); e.insert(0, v)
+            item_status_lbl.config(
+                text=f"Barcode already saved for '{row['name']}'. "
+                     "Change anything and press Update Selected Item.")
+            refresh_items()
+            if items_tree.exists(str(row["id"])):
+                items_tree.selection_set(str(row["id"]))
+            return
+        if s_name.get().strip():
+            save_item(False)
+        else:
+            item_status_lbl.config(text="New barcode. Now write item name, stock and prices, "
+                                        "then press + Save New Item.")
+            s_name.focus_set()
 
     def delete_item():
         sel = items_tree.selection() if items_tree else []
@@ -615,6 +829,7 @@ def run_app():
     tk.Button(row, text="Update Selected Item", font=("Segoe UI", 12),
               command=lambda: save_item(True)).pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=10)
     s_search.bind("<KeyRelease>", lambda _e: refresh_items())
+    s_barcode.bind("<Return>", scan_into_saved)
     for e in (s_name, s_stock, s_purchase, s_sale):
         e.bind("<Return>", lambda _e: save_item(False))
     btns = tk.Frame(items_page, bg=GREY_BG); btns.pack(fill="x", pady=6)
@@ -647,17 +862,13 @@ def run_app():
 
     def refresh_old():
         old_tree.delete(*old_tree.get_children())
-        q, bn = o_search.get().strip(), o_billno.get().strip()
         frm, to = o_from.get().strip(), o_to.get().strip()
-        rows = db.conn.execute(
-            "SELECT * FROM bills WHERE (client LIKE ? OR phone LIKE ? OR CAST(client_id AS TEXT) LIKE ?) AND bill_no LIKE ? ORDER BY id DESC",
-            (f"%{q}%", f"%{q}%", f"%{q.lstrip('Cc-')}%", f"%{bn}%")).fetchall()
+        rows = db.search_bills(o_search.get(), o_billno.get())
         if frm or to:
             rows = [r for r in rows if (not frm or bill_date_iso(r["bill_date"]) >= frm)
                     and (not to or bill_date_iso(r["bill_date"]) <= to)]
-        total_pending = 0
+        total_pending = latest_pending([dict(r) for r in rows])
         for r in rows:
-            total_pending += max(r["balance"], 0)
             old_tree.insert("", "end", iid=str(r["id"]),
                             values=(r["bill_no"], r["bill_date"], db.client_code(r["client_id"]), r["client"], r["phone"],
                                     money(r["grand"]), money(r["paid"]),
@@ -723,7 +934,7 @@ def run_app():
             sel = t.selection()
             if sel:
                 vals = t.item(sel[0], "values")
-                o_search.delete(0, "end"); o_search.insert(0, vals[1])
+                o_search.delete(0, "end"); o_search.insert(0, vals[0])
                 refresh_old(); win.destroy()
         t.bind("<Double-1>", pick)
 
@@ -773,11 +984,11 @@ def run_app():
             marks = ",".join("?" * len(ids))
             items = [dict(r) for r in db.conn.execute(
                 f"SELECT * FROM bill_items WHERE bill_id IN ({marks})", ids)]
-        profit = sum((i["price"] - i["purchase"]) * i["qty"] for i in items)
+        profit = report_profit(items)
         card_vars["Total Sale"].set(f"{money(sum(b['grand'] - b['previous'] + b['discount'] for b in bills))} PKR")
-        card_vars["Total Profit"].set(f"{money(profit)} PKR" if db.get("show_profit") == "1" else "Hidden")
+        card_vars["Total Profit"].set(f"{money(profit)} PKR")
         card_vars["Cash Received"].set(f"{money(sum(b['paid'] for b in bills))} PKR")
-        card_vars["Balance Pending"].set(f"{money(sum(max(b['balance'], 0) for b in bills))} PKR")
+        card_vars["Balance Pending"].set(f"{money(latest_pending(bills))} PKR")
         card_vars["Total Bills"].set(str(len(bills)))
         card_vars["Items Sold"].set(money(sum(i["qty"] for i in items)))
         report_tree.delete(*report_tree.get_children())
@@ -786,8 +997,7 @@ def run_app():
             a = agg.setdefault(i["name"], [0, 0, 0])
             a[0] += i["qty"]; a[1] += i["qty"] * i["price"]; a[2] += (i["price"] - i["purchase"]) * i["qty"]
         for name, a in sorted(agg.items(), key=lambda kv: -kv[1][0])[:15]:
-            report_tree.insert("", "end", values=(name, money(a[0]), money(a[1]),
-                                                  money(a[2]) if db.get("show_profit") == "1" else "—"))
+            report_tree.insert("", "end", values=(name, money(a[0]), money(a[1]), money(a[2])))
 
     tk.Button(row, text="Show Report", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
               command=refresh_report).pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=14)
@@ -812,7 +1022,6 @@ def run_app():
     toggles = {}
     for label, desc, key in [
         ("Show Purchase Price on Product Page", "OFF hides the whole purchase price column on Saved Items page", "show_purchase"),
-        ("Show Profit on Product Page", "OFF hides the whole profit column on Saved Items page", "show_profit"),
         ("Reduce Stock on Save Bill", "Stock quantity decreases automatically when bill is saved", "reduce_stock"),
     ]:
         v = tk.BooleanVar()
