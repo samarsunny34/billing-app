@@ -24,7 +24,16 @@ no driver or internet needed; you can also type a barcode number and press Enter
 - **Report** — date range sale, profit, cash, pending, top items.
 - **Settings** — shop name/phone/address, show/hide purchase price on the
   product page, reduce stock on save, low-stock level, backup, sample items,
-  and software contact card.
+  optional PIN lock, and software contact card.
+
+## Optional PIN lock
+Off by default. Set a 4-digit PIN in Settings and the Report page, Settings
+page and purchase prices stay locked until the PIN is entered; Bill and Old
+Bills always stay open. Setting a PIN shows an 8-digit recovery code once —
+write it on paper and keep it safe. Forgot the PIN? Use "PIN bhool gaye?" on
+the lock screen with the recovery code to set a new PIN (a fresh recovery
+code is issued). Forgot both? Contact the seller:
+samar.sunny34@gmail.com · 03052503676.
 
 ## Run from source
 `python main.py` (Python 3.10+, no extra packages)

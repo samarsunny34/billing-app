@@ -4,10 +4,14 @@
 Single-file desktop app (Tkinter + SQLite, no extra installs).
 Pages: Bill, Saved Items, Old Bills, Report, Settings.
 """
+import hashlib
+import hmac
 import os
+import secrets
 import shutil
 import sqlite3
 import sys
+import time
 from datetime import date, datetime
 
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0])) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
@@ -84,6 +88,36 @@ def report_profit(bill_item_rows):
                for i in bill_item_rows)
 
 
+# ----- optional 4-digit PIN (off by default) -----
+def valid_pin(pin):
+    pin = str(pin or "").strip()
+    return len(pin) == 4 and pin.isdigit()
+
+
+def _hash_secret(secret, salt_hex):
+    return hashlib.pbkdf2_hmac(
+        "sha256", str(secret).encode(), bytes.fromhex(salt_hex), 200_000).hex()
+
+
+def _new_secret_hash(secret):
+    salt = secrets.token_hex(16)
+    return salt, _hash_secret(secret, salt)
+
+
+def purchase_price_visible(show_purchase_toggle, pin_set, unlocked):
+    """Purchase price shows only if the Settings toggle is ON and the
+    PIN (when one is set) has been unlocked for this session."""
+    return bool(show_purchase_toggle) and (not pin_set or unlocked)
+
+
+def pin_lockout_seconds(failed_tries):
+    """Slow down guessing: free for 2 mistakes, then a growing wait.
+    The Bill page is never locked, so the shop keeps running."""
+    if failed_tries < 3:
+        return 0
+    return min(300, 30 * (failed_tries - 2))
+
+
 def latest_pending(bills):
     """Total still owed: each bill's balance already includes the previous
     balance, so count only the latest bill per client, never the sum."""
@@ -125,6 +159,10 @@ class DB:
             "shop_name": "My Shop", "shop_phone": "", "shop_address": "",
             "show_purchase": "0", "reduce_stock": "1",
             "low_stock": "20", "next_bill": "1",
+            # Optional PIN: empty = no PIN (default). Only salted hashes
+            # are ever stored, never the PIN or recovery code itself.
+            "pin_salt": "", "pin_hash": "",
+            "recovery_salt": "", "recovery_hash": "",
         }
         # Migration: old databases (beside the old exe) have no barcode
         # column. Add it in place so every saved item/bill is preserved.
@@ -156,6 +194,67 @@ class DB:
             (key, str(value)),
         )
         self.conn.commit()
+
+    # ----- optional PIN lock -----
+    def pin_is_set(self):
+        return bool(self.get("pin_hash"))
+
+    def _store_secret(self, prefix, secret):
+        salt, digest = _new_secret_hash(secret)
+        self.set(prefix + "_salt", salt)
+        self.set(prefix + "_hash", digest)
+
+    def _check_secret(self, prefix, secret):
+        salt, digest = self.get(prefix + "_salt"), self.get(prefix + "_hash")
+        if not salt or not digest:
+            return False
+        return hmac.compare_digest(_hash_secret(str(secret).strip(), salt), digest)
+
+    def _issue_recovery_code(self):
+        code = f"{secrets.randbelow(90_000_000) + 10_000_000:08d}"
+        self._store_secret("recovery", code)
+        return code
+
+    def set_pin(self, pin):
+        """First-time PIN. Returns the one-time-shown recovery code."""
+        if not valid_pin(pin):
+            raise ValueError("PIN must be exactly 4 numbers.")
+        if self.pin_is_set():
+            raise ValueError("PIN is already set. Use Change PIN.")
+        self._store_secret("pin", str(pin).strip())
+        return self._issue_recovery_code()
+
+    def verify_pin(self, pin):
+        return self.pin_is_set() and valid_pin(pin) and self._check_secret("pin", pin)
+
+    def change_pin(self, old_pin, new_pin):
+        if not valid_pin(new_pin):
+            raise ValueError("New PIN must be exactly 4 numbers.")
+        if not self.verify_pin(old_pin):
+            raise ValueError("Current PIN is wrong.")
+        self._store_secret("pin", str(new_pin).strip())
+
+    def remove_pin(self, pin):
+        if not self.verify_pin(pin):
+            raise ValueError("Current PIN is wrong.")
+        for key in ("pin_salt", "pin_hash", "recovery_salt", "recovery_hash"):
+            self.set(key, "")
+
+    def regenerate_recovery(self, pin):
+        if not self.verify_pin(pin):
+            raise ValueError("Current PIN is wrong.")
+        return self._issue_recovery_code()
+
+    def reset_pin_with_recovery(self, recovery_code, new_pin):
+        """Forgot PIN: recovery code sets a new PIN and is replaced by a
+        fresh recovery code (the old code stops working)."""
+        if not valid_pin(new_pin):
+            raise ValueError("New PIN must be exactly 4 numbers.")
+        code = "".join(str(recovery_code or "").split())
+        if not (len(code) == 8 and code.isdigit()) or not self._check_secret("recovery", code):
+            raise ValueError("Recovery code is wrong.")
+        self._store_secret("pin", str(new_pin).strip())
+        return self._issue_recovery_code()
 
     # ----- saved items / barcode -----
     def find_item_by_barcode(self, code):
@@ -200,6 +299,12 @@ class DB:
         name = str(name or "").strip()
         if not name:
             raise ValueError("Write item name first.")
+        if purchase is None:
+            # PIN locked: purchase price field is hidden, so keep the
+            # stored purchase price instead of wiping it to zero.
+            row = self.conn.execute(
+                "SELECT purchase FROM items WHERE id=?", (item_id,)).fetchone()
+            purchase = row["purchase"] if row else 0
         barcode = self._check_barcode_free(barcode, exclude_id=item_id)
         try:
             self.conn.execute(
@@ -428,12 +533,18 @@ def run_app():
         phone = db.get("shop_phone", "")
         shop_phone_lbl.config(text=f"Shop Phone: {phone}  ·  Saved once" if phone else "")
 
+    current_page = {"name": "Bill"}
+    # PIN unlock lasts for this session only; restarting the app locks again.
+    pin_state = {"unlocked": False, "fails": 0, "wait_until": 0.0}
+
     def show(name):
+        current_page["name"] = name
         for p in pages.values():
             p.pack_forget()
         pages[name].pack(fill="both", expand=True)
         for n, b in nav_btns.items():
             b.config(bg=NAVY if n == name else "white", fg="white" if n == name else "black")
+        refresh_lock_ui()
         refreshers.get(name, lambda: None)()
 
     for name in ["Bill", "Saved Items", "Old Bills", "Report", "Settings"]:
@@ -442,6 +553,8 @@ def run_app():
         b.pack(side="left", expand=True, fill="x", padx=3)
         nav_btns[name] = b
         pages[name] = tk.Frame(content, bg=GREY_BG)
+    lock_btn = tk.Button(nav, text="🔒 Lock", font=("Segoe UI", 12, "bold"),
+                         relief="solid", bd=1, command=lambda: lock_app())
 
     def field(parent, label, width=18):
         f = tk.Frame(parent, bg=GREY_BG)
@@ -468,6 +581,144 @@ def run_app():
         t.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
         return t
+
+    # ---------------- PIN lock (optional, off by default) ----------------
+    def pin_locked():
+        return db.pin_is_set() and not pin_state["unlocked"]
+
+    def purchase_visible():
+        return purchase_price_visible(db.get("show_purchase") == "1",
+                                      db.pin_is_set(), pin_state["unlocked"])
+
+    def refresh_lock_ui():
+        if db.pin_is_set() and pin_state["unlocked"]:
+            lock_btn.pack(side="right", padx=3, ipady=2, ipadx=10)
+        else:
+            lock_btn.pack_forget()
+
+    def lock_app():
+        pin_state["unlocked"] = False
+        recovery_lbl.config(text="")
+        refresh_lock_ui()
+        show(current_page["name"])
+
+    def unlock_session():
+        pin_state["unlocked"] = True
+        pin_state["fails"] = 0
+        pin_state["wait_until"] = 0.0
+        refresh_lock_ui()
+        show(current_page["name"])
+
+    def pin_wait_left():
+        return max(0, int(pin_state["wait_until"] - time.time() + 0.999))
+
+    def register_pin_fail(msg_lbl):
+        pin_state["fails"] += 1
+        wait = pin_lockout_seconds(pin_state["fails"])
+        if wait:
+            pin_state["wait_until"] = time.time() + wait
+            msg_lbl.config(text=f"Ghalat PIN / code. {wait} second ruk kar dobara try karen.")
+        else:
+            msg_lbl.config(text="Ghalat PIN / code. Dobara try karen.")
+
+    def try_unlock(pin, msg_lbl):
+        wait = pin_wait_left()
+        if wait:
+            msg_lbl.config(text=f"Thora ruken, {wait} second baad try karen.")
+            return False
+        if db.verify_pin(pin):
+            unlock_session()
+            return True
+        register_pin_fail(msg_lbl)
+        return False
+
+    def digits_only(max_len):
+        return (root.register(lambda p: p == "" or (p.isdigit() and len(p) <= max_len)), "%P")
+
+    def make_lock_panel(parent, heading):
+        """Inline lock screen (no popup): PIN entry, forgot-PIN recovery
+        flow, and the new recovery code shown once after a reset."""
+        panel = tk.Frame(parent, bg="white", bd=1, relief="solid")
+        inner = tk.Frame(panel, bg="white")
+        inner.pack(expand=True, pady=30)
+        tk.Label(inner, text="🔒 " + heading, bg="white", fg=NAVY,
+                 font=("Segoe UI", 16, "bold")).pack(pady=(0, 4))
+        tk.Label(inner, bg="white", fg="#666666", font=("Segoe UI", 11),
+                 text="Ye page PIN se band hai. Bill aur Old Bills hamesha khulay hain.").pack(pady=(0, 12))
+        main_box = tk.Frame(inner, bg="white"); main_box.pack()
+        pin_e = tk.Entry(main_box, font=("Segoe UI", 18, "bold"), width=10, justify="center",
+                         show="•", validate="key", validatecommand=digits_only(4))
+        pin_e.pack(ipady=6)
+        msg_lbl = tk.Label(inner, text="", bg="white", fg=RED, font=("Segoe UI", 11, "bold"),
+                           wraplength=520, justify="center")
+        msg_lbl.pack(pady=8)
+        btn_row = tk.Frame(main_box, bg="white"); btn_row.pack()
+        tk.Button(btn_row, text="Unlock", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
+                  command=lambda: (try_unlock(pin_e.get(), msg_lbl),
+                                   pin_e.delete(0, "end"))).pack(side="left", padx=4, ipady=4, ipadx=18)
+        forgot_box = tk.Frame(inner, bg="white")
+        tk.Label(forgot_box, bg="white", font=("Segoe UI", 11, "bold"),
+                 text="Recovery code (8 number, kagaz wala)").pack()
+        rec_e = tk.Entry(forgot_box, font=("Segoe UI", 14, "bold"), width=14, justify="center",
+                         validate="key", validatecommand=digits_only(8))
+        rec_e.pack(ipady=4, pady=(2, 8))
+        tk.Label(forgot_box, bg="white", font=("Segoe UI", 11, "bold"),
+                 text="Naya PIN (4 number)").pack()
+        new_pin_e = tk.Entry(forgot_box, font=("Segoe UI", 14, "bold"), width=10, justify="center",
+                             show="•", validate="key", validatecommand=digits_only(4))
+        new_pin_e.pack(ipady=4, pady=(2, 8))
+        success_box = tk.Frame(inner, bg="white")
+        success_lbl = tk.Label(success_box, bg="white", fg=GREEN, font=("Segoe UI", 12, "bold"),
+                               wraplength=520, justify="center")
+        success_lbl.pack(pady=(0, 10))
+        tk.Button(success_box, text="Continue", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
+                  command=unlock_session).pack(ipady=4, ipadx=18)
+
+        def show_forgot():
+            main_box.pack_forget(); success_box.pack_forget()
+            msg_lbl.config(text="")
+            forgot_box.pack(); rec_e.focus_set()
+
+        def show_main():
+            forgot_box.pack_forget(); success_box.pack_forget()
+            msg_lbl.config(text="")
+            main_box.pack(); pin_e.focus_set()
+
+        def try_reset():
+            wait = pin_wait_left()
+            if wait:
+                msg_lbl.config(text=f"Thora ruken, {wait} second baad try karen.")
+                return
+            try:
+                code = db.reset_pin_with_recovery(rec_e.get(), new_pin_e.get())
+            except ValueError as exc:
+                if "exactly 4" in str(exc):
+                    msg_lbl.config(text="Naya PIN sirf 4 number ka hona chahiye.")
+                else:
+                    register_pin_fail(msg_lbl)
+                return
+            pin_state["fails"] = 0; pin_state["wait_until"] = 0.0
+            rec_e.delete(0, "end"); new_pin_e.delete(0, "end"); pin_e.delete(0, "end")
+            forgot_box.pack_forget(); main_box.pack_forget(); msg_lbl.config(text="")
+            success_lbl.config(
+                text="PIN reset ho gaya. Aapka NAYA recovery code hai:\n\n"
+                     f"{code}\n\nIsay kagaz par likh kar mehfooz jagah rakhen. "
+                     "Purana recovery code ab nahi chalega.")
+            success_box.pack()
+
+        tk.Button(btn_row, text="PIN bhool gaye?", font=("Segoe UI", 11),
+                  command=show_forgot).pack(side="left", padx=4, ipady=4, ipadx=10)
+        rec_btns = tk.Frame(forgot_box, bg="white"); rec_btns.pack()
+        tk.Button(rec_btns, text="Recovery Code Se PIN Reset Karen", bg=NAVY, fg="white",
+                  font=("Segoe UI", 11, "bold"), command=try_reset).pack(side="left", padx=4, ipady=4, ipadx=10)
+        tk.Button(rec_btns, text="Wapis", font=("Segoe UI", 11),
+                  command=show_main).pack(side="left", padx=4, ipady=4, ipadx=10)
+        pin_e.bind("<Return>", lambda _e: (try_unlock(pin_e.get(), msg_lbl),
+                                           pin_e.delete(0, "end")))
+        new_pin_e.bind("<Return>", lambda _e: try_reset())
+        panel._pin_entry = pin_e
+        panel._show_main = show_main
+        return panel
 
     # ---------------- Bill page ----------------
     bill_page = pages["Bill"]
@@ -707,13 +958,34 @@ def run_app():
     f, s_name = field(row, "Item Name"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, s_barcode = field(row, "Barcode (scan here)"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, s_stock = field(row, "Qty in Stock"); f.pack(side="left", expand=True, fill="x", padx=3)
-    f, s_purchase = field(row, "Purchase Price (PKR)"); f.pack(side="left", expand=True, fill="x", padx=3)
-    f, s_sale = field(row, "Sale Price (PKR)"); f.pack(side="left", expand=True, fill="x", padx=3)
+    s_purchase_frame, s_purchase = field(row, "Purchase Price (PKR)")
+    s_purchase_frame.pack(side="left", expand=True, fill="x", padx=3)
+    s_sale_frame, s_sale = field(row, "Sale Price (PKR)")
+    s_sale_frame.pack(side="left", expand=True, fill="x", padx=3)
     row = tk.Frame(items_page, bg=GREY_BG); row.pack(fill="x", pady=4)
     f, s_search = field(row, "Search Item / Barcode"); f.pack(side="left", expand=True, fill="x", padx=3)
     item_status_lbl = tk.Label(items_page, text="", bg=GREY_BG, fg=RED,
                                font=("Segoe UI", 10, "bold"), anchor="w")
     item_status_lbl.pack(fill="x", padx=4)
+    # Shown only while PIN-locked: purchase price stays hidden, the rest
+    # of Saved Items (add/edit/barcode) keeps working without the PIN.
+    saved_lock_bar = tk.Frame(items_page, bg="#fff3e0", bd=1, relief="solid")
+    tk.Label(saved_lock_bar, bg="#fff3e0", font=("Segoe UI", 11, "bold"),
+             text="🔒 Purchase price PIN se band hai. Unlock karen:").pack(side="left", padx=8, pady=6)
+    saved_pin_e = tk.Entry(saved_lock_bar, font=("Segoe UI", 13, "bold"), width=8,
+                           justify="center", show="•", validate="key",
+                           validatecommand=digits_only(4))
+    saved_pin_e.pack(side="left", padx=4, ipady=3)
+    saved_lock_msg = tk.Label(saved_lock_bar, text="", bg="#fff3e0", fg=RED,
+                              font=("Segoe UI", 10, "bold"))
+    tk.Button(saved_lock_bar, text="Unlock", bg=NAVY, fg="white", font=("Segoe UI", 11, "bold"),
+              command=lambda: (try_unlock(saved_pin_e.get(), saved_lock_msg),
+                               saved_pin_e.delete(0, "end"))).pack(side="left", padx=4, ipady=3, ipadx=12)
+    tk.Button(saved_lock_bar, text="PIN bhool gaye?", font=("Segoe UI", 10),
+              command=lambda: show("Settings")).pack(side="left", padx=4, ipady=3, ipadx=8)
+    saved_lock_msg.pack(side="left", padx=6)
+    saved_pin_e.bind("<Return>", lambda _e: (try_unlock(saved_pin_e.get(), saved_lock_msg),
+                                             saved_pin_e.delete(0, "end")))
     alert_lbl = tk.Label(items_page, text="", bg="#ffebee", fg=RED, font=("Segoe UI", 11, "bold"), anchor="w")
     tf_items = tk.Frame(items_page, bg=GREY_BG); tf_items.pack(fill="both", expand=True)
     items_tree = None
@@ -722,10 +994,19 @@ def run_app():
         nonlocal items_tree
         for w in tf_items.winfo_children():
             w.destroy()
+        if pin_locked():
+            s_purchase_frame.pack_forget()
+            s_purchase.delete(0, "end")
+            saved_lock_bar.pack(fill="x", pady=(0, 6), before=tf_items)
+        else:
+            saved_lock_bar.pack_forget()
+            saved_lock_msg.config(text="")
+            s_purchase_frame.pack(side="left", expand=True, fill="x", padx=3,
+                                  before=s_sale_frame)
         # No per-item Profit column here: total profit lives on Report.
         cols = ["Item Name", "Barcode", "Qty in Stock"]
         widths = [420, 240, 180]
-        if db.get("show_purchase") == "1":
+        if purchase_visible():
             cols.append("Purchase Price"); widths.append(200)
         cols.append("Sale Price (PKR)"); widths.append(200)
         items_tree = tree(tf_items, cols, widths)
@@ -735,7 +1016,7 @@ def run_app():
         low = []
         for r in rows:
             vals = [r["name"], r["barcode"] or "", money(r["stock"])]
-            if db.get("show_purchase") == "1":
+            if purchase_visible():
                 vals.append(money(r["purchase"]))
             vals.append(money(r["sale"]))
             is_low = r["stock"] <= threshold
@@ -758,7 +1039,8 @@ def run_app():
         if r:
             for e, v in [(s_name, r["name"]), (s_barcode, r["barcode"] or ""),
                          (s_stock, money(r["stock"])),
-                         (s_purchase, money(r["purchase"])), (s_sale, money(r["sale"]))]:
+                         (s_purchase, "" if pin_locked() else money(r["purchase"])),
+                         (s_sale, money(r["sale"]))]:
                 e.delete(0, "end"); e.insert(0, v)
 
     def save_item(update=False):
@@ -773,10 +1055,13 @@ def run_app():
                 if not sel:
                     item_status_lbl.config(text="Select an item from the list first, then press Update.")
                     return
-                db.update_item(sel[0], name, s_stock.get(), s_purchase.get(),
+                # Locked: purchase=None keeps the stored purchase price.
+                db.update_item(sel[0], name, s_stock.get(),
+                               None if pin_locked() else s_purchase.get(),
                                s_sale.get(), s_barcode.get())
             else:
-                db.add_item(name, s_stock.get(), s_purchase.get(),
+                db.add_item(name, s_stock.get(),
+                            0 if pin_locked() else s_purchase.get(),
                             s_sale.get(), s_barcode.get())
         except ValueError as exc:
             # Inline message, no popup (duplicate name/barcode etc.).
@@ -793,7 +1078,8 @@ def run_app():
         row = db.find_item_by_barcode(s_barcode.get())
         if row is not None and s_name.get().strip().lower() in ("", row["name"].lower()):
             for e, v in [(s_name, row["name"]), (s_stock, money(row["stock"])),
-                         (s_purchase, money(row["purchase"])), (s_sale, money(row["sale"]))]:
+                         (s_purchase, "" if pin_locked() else money(row["purchase"])),
+                         (s_sale, money(row["sale"]))]:
                 e.delete(0, "end"); e.insert(0, v)
             item_status_lbl.config(
                 text=f"Barcode already saved for '{row['name']}'. "
@@ -946,12 +1232,14 @@ def run_app():
 
     # ---------------- Report page ----------------
     report_page = pages["Report"]
-    row = tk.Frame(report_page, bg=GREY_BG); row.pack(fill="x")
+    report_lock = make_lock_panel(report_page, "Report Band Hai")
+    report_content = tk.Frame(report_page, bg=GREY_BG)
+    row = tk.Frame(report_content, bg=GREY_BG); row.pack(fill="x")
     f, r_from = field(row, "From Date (YYYY-MM-DD)"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, r_to = field(row, "To Date (YYYY-MM-DD)"); f.pack(side="left", expand=True, fill="x", padx=3)
     r_from.insert(0, date.today().replace(day=1).isoformat())
     r_to.insert(0, date.today().isoformat())
-    cards = tk.Frame(report_page, bg=GREY_BG); cards.pack(fill="x", pady=6)
+    cards = tk.Frame(report_content, bg=GREY_BG); cards.pack(fill="x", pady=6)
     card_vars = {}
     for i, label in enumerate(["Total Sale", "Total Profit", "Cash Received", "Balance Pending", "Total Bills", "Items Sold"]):
         f = tk.Frame(cards, bg="white", bd=1, relief="solid")
@@ -962,8 +1250,8 @@ def run_app():
         card_vars[label] = v
     for c in range(3):
         cards.columnconfigure(c, weight=1)
-    tk.Label(report_page, text="Top Selling Items", bg=GREY_BG, font=("Segoe UI", 14, "bold")).pack(anchor="w")
-    tf_report = tk.Frame(report_page, bg=GREY_BG); tf_report.pack(fill="both", expand=True, pady=6)
+    tk.Label(report_content, text="Top Selling Items", bg=GREY_BG, font=("Segoe UI", 14, "bold")).pack(anchor="w")
+    tf_report = tk.Frame(report_content, bg=GREY_BG); tf_report.pack(fill="both", expand=True, pady=6)
     report_tree = tree(tf_report, ["Item Name", "Qty Sold", "Sale Amount", "Profit"], [520, 220, 260, 260])
 
     def bill_date_iso(s):
@@ -975,6 +1263,14 @@ def run_app():
         return s
 
     def refresh_report():
+        if pin_locked():
+            report_content.pack_forget()
+            report_lock.pack(fill="both", expand=True, padx=40, pady=30)
+            report_lock._show_main()
+            report_lock._pin_entry.focus_set()
+            return
+        report_lock.pack_forget()
+        report_content.pack(fill="both", expand=True)
         frm, to = r_from.get().strip(), r_to.get().strip()
         bills = [dict(r) for r in db.conn.execute("SELECT * FROM bills")
                  if frm <= bill_date_iso(r["bill_date"]) <= to]
@@ -1004,11 +1300,15 @@ def run_app():
 
     # ---------------- Settings page ----------------
     set_page = pages["Settings"]
-    left = tk.Frame(set_page, bg=GREY_BG); left.pack(side="left", fill="both", expand=True)
-    right = tk.Frame(set_page, bg="white", bd=1, relief="solid")
-    right.pack(side="right", anchor="n", padx=12, pady=8, ipadx=16, ipady=12)
+    settings_lock = make_lock_panel(set_page, "Settings Band Hain")
+    settings_content = tk.Frame(set_page, bg=GREY_BG)
+    left = tk.Frame(settings_content, bg=GREY_BG); left.pack(side="left", fill="both", expand=True)
+    right_col = tk.Frame(settings_content, bg=GREY_BG)
+    right_col.pack(side="right", anchor="n", padx=12, pady=8)
+    right = tk.Frame(right_col, bg="white", bd=1, relief="solid")
+    right.pack(fill="x", ipadx=14, ipady=8)
     tk.Label(right, text="Software by", bg="white", fg="#666666", font=("Segoe UI", 11, "bold")).pack(anchor="w")
-    tk.Label(right, text="Samar Sunny", bg="white", fg=NAVY, font=("Segoe UI", 22, "bold")).pack(anchor="w", pady=4)
+    tk.Label(right, text="Samar Sunny", bg="white", fg=NAVY, font=("Segoe UI", 19, "bold")).pack(anchor="w", pady=2)
     tk.Label(right, text="To purchase this software, contact:", bg="white", font=("Segoe UI", 11)).pack(anchor="w", pady=(10, 4))
     tk.Label(right, text="samar.sunny34@gmail.com", bg="white", font=("Segoe UI", 12, "bold")).pack(anchor="w")
     tk.Label(right, text="03052503676", bg="white", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=4)
@@ -1034,6 +1334,15 @@ def run_app():
     low_e = tk.Entry(left, font=("Segoe UI", 11), width=16); low_e.pack(anchor="w", ipady=3)
 
     def refresh_settings():
+        if pin_locked():
+            settings_content.pack_forget()
+            settings_lock.pack(fill="both", expand=True, padx=40, pady=30)
+            settings_lock._show_main()
+            settings_lock._pin_entry.focus_set()
+            return
+        settings_lock.pack_forget()
+        settings_content.pack(fill="both", expand=True)
+        refresh_pin_section()
         for key, e in set_entries.items():
             e.delete(0, "end"); e.insert(0, db.get(key))
         for key, v in toggles.items():
@@ -1063,6 +1372,98 @@ def run_app():
               command=backup).pack(side="left", padx=3, ipady=4, ipadx=14)
     tk.Button(btns, text="Load Sample Items", font=("Segoe UI", 12),
               command=load_sample).pack(side="left", padx=3, ipady=4, ipadx=10)
+
+    # ----- PIN management (inside Settings, so it is itself locked) -----
+    tk.Label(right_col, text="PIN Lock (Optional)", bg=GREY_BG, fg=NAVY,
+             font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(14, 1))
+    pin_status_lbl = tk.Label(right_col, text="", bg=GREY_BG, fg="#666666",
+                              font=("Segoe UI", 10), wraplength=330, justify="left")
+    pin_status_lbl.pack(anchor="w")
+    pin_row = tk.Frame(right_col, bg=GREY_BG); pin_row.pack(anchor="w", pady=4)
+    pin_entries = {}
+    for label, key in [("Current PIN", "current"), ("New PIN (4 number)", "new"),
+                       ("New PIN Dobara", "confirm")]:
+        f = tk.Frame(pin_row, bg=GREY_BG); f.pack(side="left", padx=3)
+        tk.Label(f, text=label, bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack()
+        e = tk.Entry(f, font=("Segoe UI", 13, "bold"), width=9, justify="center",
+                     show="•", validate="key", validatecommand=digits_only(4))
+        e.pack(ipady=3)
+        pin_entries[key] = e
+    pin_msg_lbl = tk.Label(right_col, text="", bg=GREY_BG, fg=RED,
+                           font=("Segoe UI", 10, "bold"), wraplength=330, justify="left")
+    pin_msg_lbl.pack(anchor="w")
+    recovery_lbl = tk.Label(right_col, text="", bg="#e8f5e9", fg=GREEN,
+                            font=("Segoe UI", 12, "bold"), wraplength=330, justify="left")
+
+    def show_recovery_code(code):
+        recovery_lbl.config(
+            text=f"Recovery code: {code}\n"
+                 "Isay abhi kagaz par likh kar mehfooz jagah rakhen. "
+                 "PIN bhool jayen to yehi code naya PIN banayega. "
+                 "Ye code dobara nahi dikhega.")
+        recovery_lbl.pack(anchor="w", pady=6, ipadx=10, ipady=8)
+
+    def refresh_pin_section():
+        if db.pin_is_set():
+            pin_status_lbl.config(
+                text="PIN laga hua hai. Badalne, hatane ya naya recovery code "
+                     "lene ke liye Current PIN likhen.")
+        else:
+            pin_status_lbl.config(
+                text="PIN band hai (optional). New PIN 4 number ka likh kar "
+                     "dobara wahi likhen, phir Set PIN dabayen. Recovery code "
+                     "kagaz par likh kar rakhna hoga.")
+
+    def pin_action(action):
+        cur = pin_entries["current"].get().strip()
+        new = pin_entries["new"].get().strip()
+        confirm = pin_entries["confirm"].get().strip()
+        try:
+            if action == "set":
+                if db.pin_is_set():
+                    raise ValueError("PIN pehle se laga hai. Badalna ho to Change PIN use karen.")
+                if new != confirm:
+                    raise ValueError("New PIN dono jagah ek jesa likhen.")
+                code = db.set_pin(new)
+                pin_state["unlocked"] = True
+                pin_msg_lbl.config(fg=GREEN, text="PIN lag gaya. Ab Report, Settings aur "
+                                                  "purchase price PIN se band honge.")
+                show_recovery_code(code)
+            elif action == "change":
+                if new != confirm:
+                    raise ValueError("New PIN dono jagah ek jesa likhen.")
+                db.change_pin(cur, new)
+                pin_msg_lbl.config(fg=GREEN, text="PIN badal gaya.")
+            elif action == "remove":
+                db.remove_pin(cur)
+                pin_state["unlocked"] = False
+                recovery_lbl.config(text=""); recovery_lbl.pack_forget()
+                pin_msg_lbl.config(fg=GREEN, text="PIN hat gaya. Ab koi page band nahi hoga.")
+            elif action == "recovery":
+                code = db.regenerate_recovery(cur)
+                pin_msg_lbl.config(fg=GREEN, text="Naya recovery code ban gaya, purana ab nahi chalega.")
+                show_recovery_code(code)
+        except ValueError as exc:
+            text = str(exc)
+            if "exactly 4" in text:
+                text = "PIN sirf 4 number ka hona chahiye."
+            elif "wrong" in text:
+                text = "Current PIN ghalat hai."
+            pin_msg_lbl.config(fg=RED, text=text)
+            return
+        for e in pin_entries.values():
+            e.delete(0, "end")
+        refresh_pin_section(); refresh_lock_ui(); refresh_items()
+
+    pin_btns = tk.Frame(right_col, bg=GREY_BG); pin_btns.pack(anchor="w", pady=4, fill="x")
+    for i, (text, action) in enumerate([("Set PIN", "set"), ("Change", "change"),
+                                        ("Remove", "remove"), ("Recovery Code", "recovery")]):
+        tk.Button(pin_btns, text=text, font=("Segoe UI", 10, "bold"),
+                  bg=NAVY if action == "set" else "white",
+                  fg="white" if action == "set" else "black",
+                  command=lambda a=action: pin_action(a)).grid(
+                      row=0, column=i, sticky="ew", padx=2, ipady=4, ipadx=4)
+        pin_btns.columnconfigure(i, weight=1)
 
     refreshers = {"Bill": refresh_bill, "Saved Items": refresh_items, "Old Bills": refresh_old,
                   "Report": refresh_report, "Settings": refresh_settings}

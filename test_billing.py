@@ -45,7 +45,9 @@ def test_latest_pending_counts_each_client_once():
 
 import sqlite3
 import pytest
-from main import add_scanned_item, looks_like_barcode, normalize_barcode, report_profit
+from main import (add_scanned_item, looks_like_barcode, normalize_barcode,
+                  pin_lockout_seconds, purchase_price_visible, report_profit,
+                  valid_pin)
 
 def test_barcode_lookup_search_and_duplicate_blocked():
     with tempfile.TemporaryDirectory() as d:
@@ -131,4 +133,110 @@ def test_old_bills_search_by_client_code():
         assert [r["bill_no"] for r in db.search_bills("C-0001")]==["BILL-000001"]
         assert [r["bill_no"] for r in db.search_bills("c-0002")]==["BILL-000002"]
         assert [r["bill_no"] for r in db.search_bills("Bilal")]==["BILL-000002"]
+        db.conn.close()
+
+def test_pin_optional_off_by_default_and_set_verify_change_remove():
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        assert not db.pin_is_set()  # optional, off by default
+        assert valid_pin("1234") and not valid_pin("123") and not valid_pin("12345")
+        assert not valid_pin("12a4") and not valid_pin("")
+        with pytest.raises(ValueError):
+            db.set_pin("123")
+        code=db.set_pin("1234")
+        assert len(code)==8 and code.isdigit()
+        assert db.pin_is_set() and db.verify_pin("1234") and not db.verify_pin("9999")
+        # only hashes stored, never the PIN/recovery code itself
+        stored=" ".join(str(r[0]) for r in db.conn.execute(
+            "SELECT value FROM settings WHERE key LIKE 'pin_%' OR key LIKE 'recovery_%'"))
+        assert "1234" not in stored and code not in stored
+        with pytest.raises(ValueError):
+            db.set_pin("5678")  # already set
+        with pytest.raises(ValueError):
+            db.change_pin("0000","5678")  # wrong current PIN
+        db.change_pin("1234","5678")
+        assert db.verify_pin("5678") and not db.verify_pin("1234")
+        with pytest.raises(ValueError):
+            db.remove_pin("1234")
+        db.remove_pin("5678")
+        assert not db.pin_is_set() and not db.verify_pin("5678")
+        db.conn.close()
+
+def test_pin_recovery_reset_and_regenerate():
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        code=db.set_pin("1234")
+        with pytest.raises(ValueError):
+            db.reset_pin_with_recovery("00000000","9999")  # wrong recovery code
+        assert db.verify_pin("1234")  # unchanged
+        new_code=db.reset_pin_with_recovery(code,"9999")
+        assert db.verify_pin("9999") and not db.verify_pin("1234")
+        assert new_code!=code
+        with pytest.raises(ValueError):
+            db.reset_pin_with_recovery(code,"1111")  # old code no longer works
+        regen=db.regenerate_recovery("9999")
+        with pytest.raises(ValueError):
+            db.reset_pin_with_recovery(new_code,"1111")  # superseded code dead
+        db.reset_pin_with_recovery(regen,"1111")
+        assert db.verify_pin("1111")
+        db.conn.close()
+
+def test_pin_migration_from_pre_pin_db_no_data_loss():
+    with tempfile.TemporaryDirectory() as d:
+        p=os.path.join(d,"billing_data.db")
+        c=sqlite3.connect(p)
+        c.executescript("""
+            CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO settings VALUES('shop_name','Okara Store');
+            CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE COLLATE NOCASE, stock REAL DEFAULT 0,
+                purchase REAL DEFAULT 0, sale REAL DEFAULT 0, barcode TEXT DEFAULT '');
+            INSERT INTO items(name,stock,purchase,sale,barcode)
+                VALUES('Soap',10,48,60,'8964001234567');
+        """); c.commit(); c.close()
+        db=DB(p)  # pre-PIN database opens fine, PIN off, data intact
+        assert not db.pin_is_set()
+        assert db.get("shop_name")=="Okara Store"
+        assert db.find_item_by_barcode("8964001234567")["purchase"]==48
+        db.set_pin("4321"); assert db.verify_pin("4321")
+        db.conn.close()
+
+def test_purchase_price_visibility_and_locked_update_preserves_purchase():
+    # toggle ON + PIN set + locked -> hidden; unlocked -> shown;
+    # no PIN -> toggle alone decides; toggle OFF -> always hidden
+    assert purchase_price_visible(True, True, False) is False
+    assert purchase_price_visible(True, True, True) is True
+    assert purchase_price_visible(True, False, False) is True
+    assert purchase_price_visible(False, False, True) is False
+    assert purchase_price_visible(False, True, True) is False
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        iid=db.add_item("Soap",10,48,60,barcode="8964001234567")
+        # editing while PIN-locked passes purchase=None: price must survive
+        db.update_item(iid,"Soap",9,None,65,barcode="8964001234567")
+        row=db.find_item_by_barcode("8964001234567")
+        assert row["purchase"]==48 and row["sale"]==65 and row["stock"]==9
+        db.conn.close()
+
+def test_pin_lockout_grows():
+    assert pin_lockout_seconds(0)==0 and pin_lockout_seconds(2)==0
+    assert pin_lockout_seconds(3)==30 and pin_lockout_seconds(4)==60
+    assert pin_lockout_seconds(50)==300
+
+def test_seller_reset_clearing_pin_keys_keeps_all_data():
+    # What Samar's private reset tool does: clear only the PIN/recovery
+    # settings rows. Items, bills and clients must be untouched.
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        db.add_item("Soap",10,48,60,barcode="8964001234567")
+        db.save_bill("BILL-000001","18 Dec 2026","Ahmed","03001111111",
+                     [{"name":"Soap","qty":1,"price":60,"purchase":48}],0,0,60)
+        db.set_pin("1234"); assert db.pin_is_set()
+        for key in ("pin_salt","pin_hash","recovery_salt","recovery_hash"):
+            db.set(key,"")
+        assert not db.pin_is_set() and not db.verify_pin("1234")
+        assert db.find_item_by_barcode("8964001234567")["name"]=="Soap"
+        assert db.conn.execute("SELECT COUNT(*) FROM bills").fetchone()[0]==1
+        assert db.conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0]==1
+        db.set_pin("7777"); assert db.verify_pin("7777")  # shopkeeper sets new PIN
         db.conn.close()
