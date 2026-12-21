@@ -772,12 +772,14 @@ def run_app():
     f, price_e = field(row, "Price (PKR)"); f.pack(side="left", expand=True, fill="x", padx=3)
     add_btn = tk.Button(row, text="+ Add Item", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"))
     add_btn.pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=14)
+    add_page_btn = tk.Button(row, text="+ Add Page", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"))
+    add_page_btn.pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=14)
     scan_lbl = tk.Label(bill_page, bg=GREY_BG, fg=NAVY, font=("Segoe UI", 10, "bold"), anchor="w",
                         text="Barcode: click Item Name box and scan (or type the barcode number and press Enter).")
     scan_lbl.pack(fill="x", padx=4)
 
     tf_bill = tk.Frame(bill_page, bg=GREY_BG); tf_bill.pack(fill="both", expand=True, pady=4)
-    bill_tree = tree(tf_bill, ["Item Name", "Quantity", "Price (PKR)", "Total (PKR)", "Page"], [520, 180, 180, 200, 90])
+    bill_tree = tree(tf_bill, ["Item Name", "Quantity", "Price (PKR)", "Total (PKR)", "Page", "✕"], [500, 170, 170, 190, 80, 60])
 
     summary = tk.Frame(bill_page, bg="white", bd=1, relief="solid")
     summary.pack(fill="x", pady=6)
@@ -805,7 +807,7 @@ def run_app():
         bill_tree.delete(*bill_tree.get_children())
         for i in bill_items:
             bill_tree.insert("", "end", values=(i["name"], money(i["qty"]), money(i["price"]),
-                                                money(num(i["qty"]) * num(i["price"])), i["page"]))
+                                                money(num(i["qty"]) * num(i["price"])), i["page"], "✕"))
         sub, grand, bal = bill_totals()
         sum_vars["Subtotal"].set(f"{money(sub)} PKR")
         sum_vars["Grand Total Payable"].set(f"{money(grand)} PKR")
@@ -985,7 +987,13 @@ def run_app():
             refresh_bill()
 
     bill_tree.bind("<Delete>", delete_selected)
-    bill_tree.bind("<Double-1>", delete_selected)
+    def cross_click(event):
+        if bill_tree.identify_column(event.x) == "#6":
+            row_id = bill_tree.identify_row(event.y)
+            if row_id:
+                del bill_items[bill_tree.index(row_id)]
+                refresh_bill()
+    bill_tree.bind("<ButtonRelease-1>", cross_click)
 
     def current_bill_dict():
         sub, grand, bal = bill_totals()
@@ -1092,10 +1100,8 @@ def run_app():
         save_wa_btn.pack_forget(); save_print_btn.pack_forget()
         # Only two save buttons: Save + WhatsApp (Settings se ON/OFF)
         # and Save + Print (hamesha).
-        save_print_btn.pack(side="left", padx=3, ipady=4, ipadx=16)
-        save_wa_btn.pack(side="left", padx=3, ipady=4, ipadx=16, before=save_print_btn)
-    tk.Button(btns, text="Delete Selected Item", font=("Segoe UI", 12),
-              command=delete_selected).pack(side="left", padx=3, ipady=4, ipadx=10)
+        save_print_btn.pack(side="right", padx=3, ipady=6, ipadx=20)
+        save_wa_btn.pack(side="right", padx=3, ipady=6, ipadx=20, before=save_print_btn)
     tk.Button(btns, text="New Bill", font=("Segoe UI", 12),
               command=clear_bill).pack(side="left", padx=3, ipady=4, ipadx=10)
     page_lbl = tk.Label(btns, text="Page 1", bg=GREY_BG, font=("Segoe UI", 11, "bold"))
@@ -1106,8 +1112,7 @@ def run_app():
         page_lbl.config(text=f"Page {state['page']}")
         item_e.focus_set()
 
-    tk.Button(btns, text="+ Add Page", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
-              command=add_page).pack(side="right", padx=3, ipady=4, ipadx=16)
+    add_page_btn.config(command=add_page)
 
     # ---------------- Saved Items page ----------------
     items_page = pages["Saved Items"]
