@@ -1062,13 +1062,8 @@ def run_app():
             return
         shop = {"shop_name": db.get("shop_name"), "shop_phone": db.get("shop_phone"),
                 "shop_address": db.get("shop_address")}
-        path = os.path.join(APP_DIR, f"{bill['bill_no']}.pdf")
-        make_pdf(path, shop, bill, items)
         msg = bill_text(shop, bill, items)
         webbrowser.open(f"https://wa.me/{digits}?text={urllib.parse.quote(msg)}")
-        messagebox.showinfo("WhatsApp Bill",
-                            f"WhatsApp chat opened for {bill['client']}.\n\n"
-                            f"Attach this PDF file in the chat, then press Send:\n{path}")
 
     btns = tk.Frame(bill_page, bg=GREY_BG); btns.pack(fill="x", pady=4)
     tk.Button(btns, text="Save Bill", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
@@ -1355,32 +1350,17 @@ def run_app():
                 digits = "92" + digits[1:]
             if len(digits) < 11:
                 skipped.append(bill["bill_no"]); continue
-            path = os.path.join(APP_DIR, f"{bill['bill_no']}.pdf")
-            make_pdf(path, shop, bill, items)
-            by_client.setdefault(digits, {"client": bill["client"], "bills": []})["bills"].append((bill, items, path))
+            by_client.setdefault(digits, {"client": bill["client"], "bills": []})["bills"].append((bill, items))
         if not by_client:
             messagebox.showwarning("WhatsApp", "No selected bill has a proper client phone number.")
             return
-        pdf_list = []
         for digits, data in by_client.items():
             lines = []
-            for bill, items, path in data["bills"]:
+            for bill, items in data["bills"]:
                 lines.append(bill_text(shop, bill, items))
-                pdf_list.append(path)
             webbrowser.open(f"https://wa.me/{digits}?text={urllib.parse.quote((chr(10)+chr(10)).join(lines))}")
-        # Open the folder with the first PDF selected, so attaching is easy:
-        # in WhatsApp click the + / paperclip, or drag the PDF into the chat.
-        try:
-            if sys.platform.startswith("win") and pdf_list:
-                os.system(f'explorer /select,"{pdf_list[0]}"')
-        except Exception:
-            pass
-        note = f"\n\nSkipped (no proper number): {', '.join(skipped)}" if skipped else ""
-        messagebox.showinfo("WhatsApp Bills",
-                            "WhatsApp chat opened and the bill PDF folder is open with the PDF selected.\n\n"
-                            "WhatsApp does not allow auto-attach. In the chat click + (paperclip) -> Document, "
-                            "choose this PDF, then Send. Or drag the PDF file into the chat:\n"
-                            + "\n".join(pdf_list) + note)
+        if skipped:
+            messagebox.showwarning("WhatsApp", f"Skipped (no proper number): {', '.join(skipped)}")
     tk.Button(btns, text="WhatsApp Bill", bg="#1FA855", fg="white", font=("Segoe UI", 12, "bold"),
               command=whatsapp_old).pack(side="left", padx=3, ipady=4, ipadx=12)
     def client_balances():
