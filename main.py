@@ -357,6 +357,21 @@ class DB:
             self.conn.commit()
         return cur.lastrowid
 
+    def update_client(self, client_id, name, phone):
+        name, phone = str(name or "").strip(), str(phone or "").strip()
+        if not name:
+            raise ValueError("Write client name first.")
+        if phone and phone not in ("0", "00", "000", "0000"):
+            other = self.conn.execute(
+                "SELECT * FROM clients WHERE phone=? AND id<>? LIMIT 1",
+                (phone, client_id)).fetchone()
+            if other is not None:
+                raise ValueError(f"This phone number already belongs to {other['name']} "
+                                 f"({self.client_code(other['id'])}).")
+        self.conn.execute("UPDATE clients SET name=?, phone=? WHERE id=?", (name, phone, client_id))
+        self.conn.execute("UPDATE bills SET client=?, phone=? WHERE client_id=?", (name, phone, client_id))
+        self.conn.commit()
+
     def search_bills(self, query="", bill_no=""):
         q, bn = str(query or "").strip(), str(bill_no or "").strip()
         code = q[2:] if q[:2].lower() == "c-" else ""
@@ -1351,10 +1366,37 @@ def run_app():
             " FROM clients c LEFT JOIN bills b ON b.client_id=c.id GROUP BY c.id ORDER BY remaining DESC").fetchall()
         for r in rows:
             rem = r["remaining"] or 0
-            t.insert("", "end", values=(db.client_code(r["id"]), r["name"], r["phone"] or "",
+            t.insert("", "end", iid=str(r["id"]), values=(db.client_code(r["id"]), r["name"], r["phone"] or "",
                                          r["n"], money(rem)), tags=("due",) if rem > 0 else ())
         t.pack(fill="both", expand=True, padx=10, pady=10)
-        tk.Label(win, text="Double-click a client to see only that client's bills.",
+        edit_row = tk.Frame(win); edit_row.pack(fill="x", padx=10, pady=(0, 6))
+        tk.Label(edit_row, text="Edit Client - Name:", font=("Segoe UI", 11, "bold")).pack(side="left")
+        e_name = tk.Entry(edit_row, font=("Segoe UI", 12)); e_name.pack(side="left", expand=True, fill="x", padx=4, ipady=3)
+        tk.Label(edit_row, text="Phone:", font=("Segoe UI", 11, "bold")).pack(side="left")
+        e_phone = tk.Entry(edit_row, font=("Segoe UI", 12), width=16); e_phone.pack(side="left", padx=4, ipady=3)
+        def fill_edit(_=None):
+            sel = t.selection()
+            if sel:
+                vals = t.item(sel[0], "values")
+                e_name.delete(0, "end"); e_name.insert(0, vals[1])
+                e_phone.delete(0, "end"); e_phone.insert(0, vals[2])
+        def save_edit():
+            sel = t.selection()
+            if not sel:
+                messagebox.showwarning("Edit Client", "Select a client first.", parent=win); return
+            try:
+                db.update_client(int(sel[0]), e_name.get(), e_phone.get())
+            except ValueError as exc:
+                messagebox.showwarning("Edit Client", str(exc), parent=win); return
+            vals = list(t.item(sel[0], "values"))
+            vals[1], vals[2] = e_name.get().strip(), e_phone.get().strip()
+            t.item(sel[0], values=vals)
+            refresh_old(); refresh_bill()
+            messagebox.showinfo("Edit Client", "Client updated. All old bills now show the new name/number.", parent=win)
+        tk.Button(edit_row, text="Save Client", bg=NAVY, fg="white", font=("Segoe UI", 11, "bold"),
+                  command=save_edit).pack(side="left", padx=4, ipady=3, ipadx=10)
+        t.bind("<<TreeviewSelect>>", fill_edit)
+        tk.Label(win, text="Select a client to edit name/phone. Double-click to see only that client's bills.",
                  font=("Segoe UI", 10)).pack(pady=(0, 10))
         def pick(_e):
             sel = t.selection()
