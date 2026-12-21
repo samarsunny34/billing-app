@@ -1354,9 +1354,9 @@ def run_app():
     def client_balances():
         win = tk.Toplevel(root)
         win.title("Client Balances - Total Remaining Per Client")
-        win.geometry("760x460")
+        win.geometry("820x580")
         cols = ["Client ID", "Client Name", "Phone", "Total Bills", "Total Remaining (PKR)"]
-        t = ttk.Treeview(win, columns=cols, show="headings", height=14)
+        t = ttk.Treeview(win, columns=cols, show="headings", height=11)
         for c, w in zip(cols, [110, 240, 180, 110, 200]):
             t.heading(c, text=c); t.column(c, width=w, anchor="center" if c != "Client Name" else "w")
         t.tag_configure("due", foreground=RED)
