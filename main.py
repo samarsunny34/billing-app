@@ -1343,11 +1343,20 @@ def run_app():
                 lines.append(f"{bill['bill_no']}: Grand Total {money(bill['grand'])} PKR, "
                              f"Paid {money(bill['paid'])} PKR, Balance {money(bill['balance'])} PKR")
                 pdf_list.append(path)
-            lines.append("Bill PDF(s) attached.")
+            lines.append("Bill PDF bhej raha hun.")
             webbrowser.open(f"https://wa.me/{digits}?text={urllib.parse.quote(chr(10).join(lines))}")
+        # Open the folder with the first PDF selected, so attaching is easy:
+        # in WhatsApp click the + / paperclip, or drag the PDF into the chat.
+        try:
+            if sys.platform.startswith("win") and pdf_list:
+                os.system(f'explorer /select,"{pdf_list[0]}"')
+        except Exception:
+            pass
         note = f"\n\nSkipped (no proper number): {', '.join(skipped)}" if skipped else ""
         messagebox.showinfo("WhatsApp Bills",
-                            "WhatsApp chat(s) opened. Attach these PDF file(s) in the chat, then press Send:\n"
+                            "WhatsApp chat opened and the bill PDF folder is open with the PDF selected.\n\n"
+                            "WhatsApp does not allow auto-attach. In the chat click + (paperclip) -> Document, "
+                            "choose this PDF, then Send. Or drag the PDF file into the chat:\n"
                             + "\n".join(pdf_list) + note)
     tk.Button(btns, text="WhatsApp Bill", bg="#1FA855", fg="white", font=("Segoe UI", 12, "bold"),
               command=whatsapp_old).pack(side="left", padx=3, ipady=4, ipadx=12)
