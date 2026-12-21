@@ -998,8 +998,13 @@ def run_app():
         bid = db.save_bill(b["bill_no"], b["bill_date"], b["client"], b["phone"], bill_items,
                            b["discount"], b["previous"], b["paid"])
         state["saved_id"] = bid
-        messagebox.showinfo("Saved", f"Bill {b['bill_no']} saved.")
-        clear_bill()
+        saved_items = list(bill_items)
+        if wa_after_save.get():
+            clear_bill()
+            whatsapp_bill(saved_items, b)
+        else:
+            messagebox.showinfo("Saved", f"Bill {b['bill_no']} saved.")
+            clear_bill()
         return bid
 
     def print_bill(items=None, bill=None):
@@ -1023,6 +1028,23 @@ def run_app():
             pass
         messagebox.showinfo("Print Half A4 (A5)", f"Bill PDF created:\n{path}\n\nPrint it with paper size A5 (half of A4).")
 
+    def bill_text(shop, bill, items):
+        lines = [f"Assalam o Alaikum {bill['client']},",
+                 f"*{shop['shop_name']}* - Bill {bill['bill_no']} ({bill['bill_date']})",
+                 "----------------"]
+        for i in items:
+            lines.append(f"{i['name']} x {money(i['qty'])} @ {money(i['price'])} = "
+                         f"{money(num(i['qty']) * num(i['price']))} PKR")
+        lines += ["----------------",
+                  f"Subtotal: {money(bill['subtotal'])} PKR",
+                  f"Discount: -{money(bill['discount'])} PKR",
+                  f"Previous Balance: +{money(bill['previous'])} PKR",
+                  f"*Grand Total: {money(bill['grand'])} PKR*",
+                  f"Amount Paid: {money(bill['paid'])} PKR",
+                  f"*Balance Remaining: {money(bill['balance'])} PKR*",
+                  "Thank you for shopping with us!"]
+        return "\n".join(lines)
+
     def whatsapp_bill(items=None, bill=None):
         items = bill_items if items is None else items
         bill = current_bill_dict() if bill is None else bill
@@ -1039,10 +1061,7 @@ def run_app():
                 "shop_address": db.get("shop_address")}
         path = os.path.join(APP_DIR, f"{bill['bill_no']}.pdf")
         make_pdf(path, shop, bill, items)
-        msg = (f"Assalam o Alaikum {bill['client']}, your bill {bill['bill_no']} from "
-               f"{shop['shop_name']}: Grand Total {money(bill['grand'])} PKR, "
-               f"Amount Paid {money(bill['paid'])} PKR, Balance Remaining {money(bill['balance'])} PKR. "
-               f"Bill PDF is attached.")
+        msg = bill_text(shop, bill, items)
         webbrowser.open(f"https://wa.me/{digits}?text={urllib.parse.quote(msg)}")
         messagebox.showinfo("WhatsApp Bill",
                             f"WhatsApp chat opened for {bill['client']}.\n\n"
@@ -1051,6 +1070,9 @@ def run_app():
     btns = tk.Frame(bill_page, bg=GREY_BG); btns.pack(fill="x", pady=4)
     tk.Button(btns, text="Save Bill", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
               command=save_bill).pack(side="left", padx=3, ipady=4, ipadx=16)
+    wa_after_save = tk.BooleanVar(value=False)
+    tk.Checkbutton(btns, text="WhatsApp after Save", variable=wa_after_save, bg=GREY_BG,
+                   font=("Segoe UI", 11, "bold"), fg="#128C4B").pack(side="left", padx=3)
     tk.Button(btns, text="Print Half A4 (A5)", font=("Segoe UI", 12),
               command=lambda: print_bill()).pack(side="left", padx=3, ipady=4, ipadx=10)
     tk.Button(btns, text="Delete Selected Item", font=("Segoe UI", 12),
@@ -1332,19 +1354,17 @@ def run_app():
                 skipped.append(bill["bill_no"]); continue
             path = os.path.join(APP_DIR, f"{bill['bill_no']}.pdf")
             make_pdf(path, shop, bill, items)
-            by_client.setdefault(digits, {"client": bill["client"], "bills": []})["bills"].append((bill, path))
+            by_client.setdefault(digits, {"client": bill["client"], "bills": []})["bills"].append((bill, items, path))
         if not by_client:
             messagebox.showwarning("WhatsApp", "No selected bill has a proper client phone number.")
             return
         pdf_list = []
         for digits, data in by_client.items():
-            lines = [f"Assalam o Alaikum {data['client']}, your bill(s) from {shop['shop_name']}:"]
-            for bill, path in data["bills"]:
-                lines.append(f"{bill['bill_no']}: Grand Total {money(bill['grand'])} PKR, "
-                             f"Paid {money(bill['paid'])} PKR, Balance {money(bill['balance'])} PKR")
+            lines = []
+            for bill, items, path in data["bills"]:
+                lines.append(bill_text(shop, bill, items))
                 pdf_list.append(path)
-            lines.append("Bill PDF bhej raha hun.")
-            webbrowser.open(f"https://wa.me/{digits}?text={urllib.parse.quote(chr(10).join(lines))}")
+            webbrowser.open(f"https://wa.me/{digits}?text={urllib.parse.quote((chr(10)+chr(10)).join(lines))}")
         # Open the folder with the first PDF selected, so attaching is easy:
         # in WhatsApp click the + / paperclip, or drag the PDF into the chat.
         try:
