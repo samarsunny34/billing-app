@@ -453,11 +453,11 @@ def make_pdf(path, shop, bill, items):
             y -= 4
             lines.append(f"0 g 30 {y} m 390 {y} l S"); y -= 16
             # Summary in full-width rows, no empty left side.
-            text(30, y, f"Subtotal: {money(bill['subtotal'])} PKR", 10, True)
-            text(165, y, f"Discount: -{money(bill['discount'])} PKR", 10, True)
-            right(390, y, f"Previous Balance: +{money(bill['previous'])} PKR", 10, True); y -= 17
+            text(30, y, f"Subtotal: {money(bill['subtotal'])} PKR", 9, True)
+            text(155, y, f"Discount: -{money(bill['discount'])} PKR", 9, True)
+            right(390, y, f"Previous Balance: +{money(bill['previous'])} PKR", 9, True); y -= 16
             text(30, y, f"Grand Total: {money(bill['grand'])} PKR", 12, True)
-            text(190, y, f"Amount Paid: {money(bill['paid'])} PKR", 10, True)
+            right(390, y, f"Amount Paid: {money(bill['paid'])} PKR", 10, True); y -= 17
             right(390, y, f"Balance Remaining: {money(bill['balance'])} PKR", 12, True); y -= 24
             center(y, "Thank you for shopping with us!", 10, True); y -= 13
             center(y, "Software by Samar Sunny - 03052503676", 8, True)
