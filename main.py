@@ -1565,7 +1565,7 @@ def run_app():
         for key, e in set_entries.items():
             e.delete(0, "end"); e.insert(0, db.get(key))
         for key, v in toggles.items():
-            v.set(db.get(key) == "1")
+            v.set(db.get(key, "1" if key in ("save_whatsapp_btn", "save_print_btn") else "0") == "1")
         low_e.delete(0, "end"); low_e.insert(0, db.get("low_stock", "20"))
 
     def save_settings():
