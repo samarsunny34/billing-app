@@ -159,7 +159,7 @@ class DB:
         )
         defaults = {
             "shop_name": "My Shop", "shop_phone": "", "shop_address": "",
-            "show_purchase": "0", "reduce_stock": "1",
+            "show_purchase": "0", "reduce_stock": "1", "save_whatsapp_btn": "1", "save_print_btn": "1",
             "low_stock": "20", "next_bill": "1",
             # Optional PIN: empty = no PIN (default). Only salted hashes
             # are ever stored, never the PIN or recovery code itself.
@@ -814,6 +814,12 @@ def run_app():
         item_e["values"] = names
         clients = db.conn.execute("SELECT name, phone FROM clients ORDER BY name").fetchall()
         client_e["values"] = [f"{c['name']} ({c['phone']})" if c["phone"] else c["name"] for c in clients]
+        if "refresh_save_buttons" in globals():
+            pass
+        try:
+            refresh_save_buttons()
+        except NameError:
+            pass
 
     def fill_price(_=None):
         row = db.conn.execute("SELECT sale FROM items WHERE name=? COLLATE NOCASE", (item_e.get().strip(),)).fetchone()
@@ -1001,7 +1007,7 @@ def run_app():
             sum_vars[label].delete(0, "end"); sum_vars[label].insert(0, "0")
         refresh_bill()
 
-    def save_bill():
+    def save_bill(action=None):
         if not bill_items:
             messagebox.showwarning("Save Bill", "Add at least one item first.")
             return None
@@ -1010,12 +1016,13 @@ def run_app():
                            b["discount"], b["previous"], b["paid"])
         state["saved_id"] = bid
         saved_items = list(bill_items)
-        if wa_after_save.get():
-            clear_bill()
+        clear_bill()
+        if action == "whatsapp":
             whatsapp_bill(saved_items, b)
+        elif action == "print":
+            print_bill(saved_items, b)
         else:
             messagebox.showinfo("Saved", f"Bill {b['bill_no']} saved.")
-            clear_bill()
         return bid
 
     def print_bill(items=None, bill=None):
@@ -1076,9 +1083,17 @@ def run_app():
     btns = tk.Frame(bill_page, bg=GREY_BG); btns.pack(fill="x", pady=4)
     tk.Button(btns, text="Save Bill", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
               command=save_bill).pack(side="left", padx=3, ipady=4, ipadx=16)
-    wa_after_save = tk.BooleanVar(value=False)
-    tk.Checkbutton(btns, text="WhatsApp after Save", variable=wa_after_save, bg=GREY_BG,
-                   font=("Segoe UI", 11, "bold"), fg="#128C4B").pack(side="left", padx=3)
+    save_wa_btn = tk.Button(btns, text="Save + WhatsApp", bg="#1FA855", fg="white",
+                            font=("Segoe UI", 12, "bold"), command=lambda: save_bill("whatsapp"))
+    save_print_btn = tk.Button(btns, text="Save + Print", bg="#5B4CAD", fg="white",
+                               font=("Segoe UI", 12, "bold"), command=lambda: save_bill("print"))
+    def refresh_save_buttons():
+        save_wa_btn.pack_forget(); save_print_btn.pack_forget()
+        if db.get("save_whatsapp_btn", "1") == "1":
+            save_wa_btn.pack(side="left", padx=3, ipady=4, ipadx=12, after=btns.winfo_children()[0])
+        if db.get("save_print_btn", "1") == "1":
+            anchor = save_wa_btn if db.get("save_whatsapp_btn", "1") == "1" else btns.winfo_children()[0]
+            save_print_btn.pack(side="left", padx=3, ipady=4, ipadx=12, after=anchor)
     tk.Button(btns, text="Print Half A4 (A5)", font=("Segoe UI", 12),
               command=lambda: print_bill()).pack(side="left", padx=3, ipady=4, ipadx=10)
     tk.Button(btns, text="Delete Selected Item", font=("Segoe UI", 12),
@@ -1525,6 +1540,8 @@ def run_app():
     for label, desc, key in [
         ("Show Purchase Price on Product Page", "OFF hides the whole purchase price column on Saved Items page", "show_purchase"),
         ("Reduce Stock on Save Bill", "Stock quantity decreases automatically when bill is saved", "reduce_stock"),
+        ("Show Save + WhatsApp Button on Bill Page", "One button saves the bill and sends it on WhatsApp", "save_whatsapp_btn"),
+        ("Show Save + Print Button on Bill Page", "One button saves the bill and prints it", "save_print_btn"),
     ]:
         v = tk.BooleanVar()
         tk.Checkbutton(left, text=label, variable=v, bg=GREY_BG,
@@ -1557,7 +1574,7 @@ def run_app():
         for key, v in toggles.items():
             db.set(key, "1" if v.get() else "0")
         db.set("low_stock", str(int(num(low_e.get(), 20))))
-        refresh_header(); refresh_items()
+        refresh_header(); refresh_items(); refresh_bill()
         messagebox.showinfo("Settings", "Settings saved.")
 
     def load_sample():
