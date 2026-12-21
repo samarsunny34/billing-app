@@ -575,7 +575,7 @@ def run_app():
         refreshers.get(name, lambda: None)()
 
     for name in ["Bill", "Saved Items", "Old Bills", "Report", "Settings"]:
-        b = tk.Button(nav, text=name, font=("Segoe UI", 12, "bold"), relief="solid", bd=1,
+        b = tk.Button(nav, text=name, font=("Segoe UI", 11, "bold"), relief="solid", bd=1,
                       command=lambda n=name: show(n))
         b.pack(side="left", expand=True, fill="x", padx=3)
         nav_btns[name] = b
@@ -585,8 +585,8 @@ def run_app():
 
     def field(parent, label, width=18):
         f = tk.Frame(parent, bg=GREY_BG)
-        tk.Label(f, text=label, bg=GREY_BG, font=("Segoe UI", 11, "bold")).pack()
-        e = tk.Entry(f, font=("Segoe UI", 12), width=width)
+        tk.Label(f, text=label, bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack()
+        e = tk.Entry(f, font=("Segoe UI", 11), width=width)
         e.pack(fill="x", ipady=3)
         return f, e
 
@@ -770,10 +770,10 @@ def run_app():
     f.pack(side="left", expand=True, fill="x", padx=3)
     f, qty_e = field(row, "Qty"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, price_e = field(row, "Price (PKR)"); f.pack(side="left", expand=True, fill="x", padx=3)
-    add_btn = tk.Button(row, text="+ Add Item", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"))
-    add_btn.pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=14)
-    add_page_btn = tk.Button(row, text="+ Add Page", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"))
-    add_page_btn.pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=14)
+    add_btn = tk.Button(row, text="+ Add Item", bg=NAVY, fg="white", font=("Segoe UI", 11, "bold"))
+    add_btn.pack(side="left", padx=3, pady=(16, 0), ipady=2, ipadx=10)
+    add_page_btn = tk.Button(row, text="+ Add Page", bg=NAVY, fg="white", font=("Segoe UI", 11, "bold"))
+    add_page_btn.pack(side="left", padx=3, pady=(16, 0), ipady=2, ipadx=10)
     scan_lbl = tk.Label(bill_page, bg=GREY_BG, fg=NAVY, font=("Segoe UI", 10, "bold"), anchor="w",
                         text="Barcode: click Item Name box and scan (or type the barcode number and press Enter).")
     scan_lbl.pack(fill="x", padx=4)
@@ -1093,15 +1093,15 @@ def run_app():
 
     btns = tk.Frame(bill_page, bg=GREY_BG); btns.pack(fill="x", pady=4)
     save_wa_btn = tk.Button(btns, text="Save + WhatsApp", bg="#1FA855", fg="white",
-                            font=("Segoe UI", 12, "bold"), command=lambda: save_bill("whatsapp"))
+                            font=("Segoe UI", 11, "bold"), command=lambda: save_bill("whatsapp"))
     save_print_btn = tk.Button(btns, text="Save + Print", bg="#5B4CAD", fg="white",
-                               font=("Segoe UI", 12, "bold"), command=lambda: save_bill("print"))
+                               font=("Segoe UI", 11, "bold"), command=lambda: save_bill("print"))
     def refresh_save_buttons():
         save_wa_btn.pack_forget(); save_print_btn.pack_forget()
         # Only two save buttons: Save + WhatsApp (Settings se ON/OFF)
         # and Save + Print (hamesha).
-        save_print_btn.pack(side="right", padx=3, ipady=3, ipadx=14)
-        save_wa_btn.pack(side="right", padx=3, ipady=3, ipadx=14, before=save_print_btn)
+        save_print_btn.pack(side="right", padx=3, ipady=2, ipadx=10)
+        save_wa_btn.pack(side="right", padx=3, ipady=2, ipadx=10, before=save_print_btn)
     tk.Button(btns, text="New Bill", font=("Segoe UI", 12),
               command=clear_bill).pack(side="left", padx=3, ipady=4, ipadx=10)
     page_lbl = tk.Label(btns, text="Page 1", bg=GREY_BG, font=("Segoe UI", 11, "bold"))
@@ -1545,8 +1545,8 @@ def run_app():
 
     set_entries = {}
     for label, key in [("Shop Name", "shop_name"), ("Shop Phone", "shop_phone"), ("Shop Address", "shop_address")]:
-        tk.Label(left, text=label, bg=GREY_BG, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(6, 1))
-        e = tk.Entry(left, font=("Segoe UI", 11), width=52); e.pack(anchor="w", ipady=3)
+        tk.Label(left, text=label, bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(3, 0))
+        e = tk.Entry(left, font=("Segoe UI", 10), width=52); e.pack(anchor="w", ipady=2)
         set_entries[key] = e
     toggles = {}
     for label, desc, key in [
@@ -1556,21 +1556,22 @@ def run_app():
     ]:
         v = tk.BooleanVar()
         tk.Checkbutton(left, text=label, variable=v, bg=GREY_BG,
-                       font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(8, 0))
-        tk.Label(left, text=desc, bg=GREY_BG, fg="#666666", font=("Segoe UI", 10)).pack(anchor="w", padx=24)
+                       font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(4, 0))
+        tk.Label(left, text=desc, bg=GREY_BG, fg="#666666", font=("Segoe UI", 9)).pack(anchor="w", padx=24)
         toggles[key] = v
     tk.Label(left, text="Low Stock Alert When Qty Is Or Less", bg=GREY_BG,
              font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(8, 1))
     low_e = tk.Entry(left, font=("Segoe UI", 11), width=16); low_e.pack(anchor="w", ipady=3)
-    tk.Label(left, text="Theme", bg=GREY_BG, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(10, 1))
-    theme_e = ttk.Combobox(left, values=["White Theme", "Dark Theme"], state="readonly",
-                           font=("Segoe UI", 11), width=24)
-    theme_e.pack(anchor="w", ipady=3)
-    tk.Label(left, text="Enter Dabane Par (Bill Page)", bg=GREY_BG,
-             font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(10, 1))
-    enter_e = ttk.Combobox(left, values=["Save + WhatsApp", "Save + Print", "Band (Kuch Na Ho)"],
-                           state="readonly", font=("Segoe UI", 11), width=24)
-    enter_e.pack(anchor="w", ipady=3)
+    theme_row = tk.Frame(left, bg=GREY_BG); theme_row.pack(anchor="w", pady=(6, 0))
+    tk.Label(theme_row, text="Theme:", bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack(side="left")
+    theme_e = ttk.Combobox(theme_row, values=["White Theme", "Dark Theme"], state="readonly",
+                           font=("Segoe UI", 10), width=16)
+    theme_e.pack(side="left", padx=4, ipady=2)
+    tk.Label(theme_row, text="Enter Dabane Par:", bg=GREY_BG,
+             font=("Segoe UI", 10, "bold")).pack(side="left", padx=(14, 0))
+    enter_e = ttk.Combobox(theme_row, values=["Save + WhatsApp", "Save + Print", "Band (Kuch Na Ho)"],
+                           state="readonly", font=("Segoe UI", 10), width=18)
+    enter_e.pack(side="left", padx=4, ipady=2)
 
     def refresh_settings():
         if pin_locked():
