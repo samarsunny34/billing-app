@@ -286,7 +286,7 @@ class DB:
         if not name:
             raise ValueError("Write item name first.")
         if num(purchase) > 0 and num(sale) < num(purchase):
-            raise ValueError("Sale price purchase price se kam hai.")
+            raise ValueError("Sale price is less than purchase price.")
         barcode = self._check_barcode_free(barcode)
         try:
             cur = self.conn.execute(
@@ -847,7 +847,7 @@ def run_app():
             return
         saved = db.conn.execute("SELECT purchase FROM items WHERE name=? COLLATE NOCASE", (name,)).fetchone()
         if saved and num(saved["purchase"]) > 0 and price < num(saved["purchase"]):
-            scan_lbl.config(fg=RED, text="Sale price purchase price se kam hai.")
+            scan_lbl.config(fg=RED, text="Sale price is less than purchase price.")
             price_e.focus_set(); price_e.select_range(0, "end")
             return
         bill_items.append({"name": name, "qty": qty, "price": price,
