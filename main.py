@@ -430,17 +430,19 @@ def make_pdf(path, shop, bill, items):
 
     font = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
     font_b = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>")
+    font_bi = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-BoldOblique >>")
     page_ids = []
     content_ids = []
     for pi, page_items in enumerate(pages):
         lines = []
 
-        def text(x, y, s, size=10, bold=False):
-            lines.append(f"0 g BT /{'FB' if bold else 'F'} {size} Tf {x} {y} Td ({esc(s)}) Tj ET")
+        def text(x, y, s, size=10, bold=True, italic=False):
+            fname = "FBI" if italic else ("FB" if bold else "F")
+            lines.append(f"0 g BT /{fname} {size} Tf {x} {y} Td ({esc(s)}) Tj ET")
 
-        def right(x, y, s, size=10, bold=False):
+        def right(x, y, s, size=10, bold=True, italic=False):
             w = len(str(s)) * size * 0.52
-            text(x - w, y, s, size, bold)
+            text(x - w, y, s, size, bold, italic)
 
         def center(y, s, size=10, bold=False):
             w = len(str(s)) * size * 0.52
@@ -462,22 +464,28 @@ def make_pdf(path, shop, bill, items):
         lines.append(f"0 g 30 {y} m 390 {y} l S"); y -= 14
         for i in page_items:
             text(30, y, str(i["name"])[:38], 10)
-            text(245, y, money(i["qty"]), 10)
-            text(305, y, money(i["price"]), 10)
-            right(390, y, money(num(i["qty"]) * num(i["price"])), 10)
+            text(245, y, money(i["qty"]), 10, True, True)
+            text(305, y, money(i["price"]), 10, True, True)
+            right(390, y, money(num(i["qty"]) * num(i["price"])), 10, True, True)
             y -= 13.5
         if pi == len(pages) - 1:
             y -= 4
             lines.append(f"0 g 30 {y} m 390 {y} l S"); y -= 16
             # Summary in full-width rows, no empty left side.
-            text(30, y, f"Subtotal: {money(bill['subtotal'])} PKR", 9, True)
-            text(155, y, f"Discount: -{money(bill['discount'])} PKR", 9, True)
-            right(390, y, f"Previous Balance: +{money(bill['previous'])} PKR", 9, True); y -= 16
-            text(30, y, f"Grand Total: {money(bill['grand'])} PKR", 12, True)
-            right(390, y, f"Amount Paid: {money(bill['paid'])} PKR", 10, True); y -= 17
-            right(390, y, f"Balance Remaining: {money(bill['balance'])} PKR", 12, True); y -= 24
-            center(y, "Thank you for shopping with us!", 10, True); y -= 13
-            center(y, "Software by Samar Sunny - 03052503676", 8, True)
+            text(30, y, "Previous Balance: ", 9, True)
+            text(118, y, f"+{money(bill['previous'])} PKR", 9, True, True)
+            text(200, y, "Discount: ", 9, True)
+            text(248, y, f"-{money(bill['discount'])} PKR", 9, True, True)
+            right(390, y, f"{money(bill['subtotal'])} PKR", 9, True, True)
+            right(390 - len(f"{money(bill['subtotal'])} PKR") * 9 * 0.52 - 4, y, "Subtotal: ", 9, True); y -= 16
+            text(30, y, "Grand Total: ", 12, True)
+            text(112, y, f"{money(bill['grand'])} PKR", 12, True, True)
+            right(390, y, f"{money(bill['paid'])} PKR", 10, True, True)
+            right(390 - len(f"{money(bill['paid'])} PKR") * 10 * 0.52 - 4, y, "Amount Paid: ", 10, True); y -= 17
+            right(390, y, f"{money(bill['balance'])} PKR", 12, True, True)
+            right(390 - len(f"{money(bill['balance'])} PKR") * 12 * 0.52 - 4, y, "Balance Remaining: ", 12, True); y -= 22
+            center(y, "Thank you for shopping with us!", 8, True); y -= 11
+            center(y, "Software by Samar Sunny - 03052503676", 7, True)
         stream = "\n".join(lines).encode("latin-1", "replace")
         cid = add(b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream")
         content_ids.append(cid)
@@ -486,7 +494,7 @@ def make_pdf(path, shop, bill, items):
     for idx, cid in enumerate(content_ids):
         pid = add(
             f"<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 420 595] "
-            f"/Contents {cid} 0 R /Resources << /Font << /F {font} 0 R /FB {font_b} 0 R >> >> >>"
+            f"/Contents {cid} 0 R /Resources << /Font << /F {font} 0 R /FB {font_b} 0 R /FBI {font_bi} 0 R >> >> >>"
         )
         page_ids[idx] = pid
     kids = " ".join(f"{p} 0 R" for p in page_ids)
