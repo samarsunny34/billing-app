@@ -1531,18 +1531,20 @@ def run_app():
     set_page = pages["Settings"]
     settings_lock = make_lock_panel(set_page, "Settings Band Hain")
     settings_content = tk.Frame(set_page, bg=GREY_BG)
-    left = tk.Frame(settings_content, bg=GREY_BG); left.pack(fill="x", padx=6)
-    right_col = tk.Frame(settings_content, bg=GREY_BG)
-    right_col.pack(fill="x", padx=6, pady=(4, 0))
+    shop_holder = tk.Frame(settings_content, bg=GREY_BG); shop_holder.pack(fill="x", padx=6)
+    cols = tk.Frame(settings_content, bg=GREY_BG); cols.pack(fill="both", expand=True, padx=6)
+    left = tk.Frame(cols, bg=GREY_BG); left.pack(side="left", fill="both", expand=True)
+    right_col = tk.Frame(cols, bg=GREY_BG)
+    right_col.pack(side="left", fill="both", expand=True, padx=(30, 0))
     pin_box = tk.Frame(right_col, bg=GREY_BG); pin_box.pack(fill="x")
-    right = tk.Frame(right_col, bg="white", bd=1, relief="solid")
-    right.pack(fill="x", pady=(8, 0), ipady=4)
+    right = tk.Frame(settings_content, bg="white", bd=1, relief="solid")
+    right.pack(fill="x", padx=6, pady=(8, 4), ipady=4)
     tk.Label(right, text="Software by  Samar Sunny   ·   To purchase this software, contact:  "
                          "samar.sunny34@gmail.com   ·   03052503676   ·   Billing App for Shops",
              bg="white", fg=NAVY, font=("Segoe UI", 10, "bold")).pack()
 
     set_entries = {}
-    shop_row = tk.Frame(left, bg=GREY_BG); shop_row.pack(fill="x")
+    shop_row = tk.Frame(shop_holder, bg=GREY_BG); shop_row.pack(fill="x")
     for label, key in [("Shop Name", "shop_name"), ("Shop Phone", "shop_phone"), ("Shop Address", "shop_address")]:
         f = tk.Frame(shop_row, bg=GREY_BG); f.pack(side="left", expand=True, fill="x", padx=3)
         tk.Label(f, text=label, bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack(anchor="w")
@@ -1702,7 +1704,7 @@ def run_app():
             e.delete(0, "end")
         refresh_pin_section(); refresh_lock_ui(); refresh_items()
 
-    pin_btns = tk.Frame(pin_box, bg=GREY_BG); pin_btns.pack(anchor="w", pady=4, fill="x")
+    pin_btns = tk.Frame(pin_box, bg=GREY_BG); pin_btns.pack(anchor="w", pady=4)
     for i, (text, action) in enumerate([("Set PIN", "set"), ("Change", "change"),
                                         ("Remove", "remove"), ("Recovery Code", "recovery")]):
         tk.Button(pin_btns, text=text, font=("Segoe UI", 10, "bold"),
