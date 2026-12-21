@@ -932,7 +932,7 @@ def run_app():
                                  selectbackground=NAVY, selectforeground="white")
                 lst.pack(fill="both", expand=True)
                 box["win"], box["list"] = win, lst
-                lst.bind("<ButtonRelease-1>", pick)
+                lst.bind("<ButtonPress-1>", pick)
             lst = box["list"]
             lst.delete(0, "end")
             for m in matches:
@@ -941,15 +941,18 @@ def run_app():
             x = entry.winfo_rootx(); y = entry.winfo_rooty() + entry.winfo_height()
             box["win"].geometry(f"{entry.winfo_width()}x{len(matches)*26+4}+{x}+{y}")
             box["win"].lift()
-        def pick(_=None):
-            sel = box["list"].curselection() if box["list"] else ()
+        def pick(event=None):
+            if not box["list"]:
+                return
+            idx = box["list"].nearest(event.y) if event is not None else -1
+            sel = (idx,) if idx >= 0 else box["list"].curselection()
             if sel:
                 value = box["list"].get(sel[0])
                 entry.delete(0, "end"); entry.insert(0, value)
                 hide(); on_pick()
         entry.bind("<KeyRelease>", show, add="+")
         entry.bind("<Escape>", lambda _e: hide(), add="+")
-        entry.bind("<FocusOut>", lambda _e: root.after(200, hide), add="+")
+        entry.bind("<FocusOut>", lambda _e: root.after(600, hide), add="+")
 
     attach_suggestions(client_e,
                        lambda: [f"{c['name']} ({c['phone']})" if c["phone"] else c["name"]
