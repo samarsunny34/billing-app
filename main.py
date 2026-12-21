@@ -896,19 +896,53 @@ def run_app():
     client_e.bind("<FocusOut>", auto_previous)
     client_e.bind("<<ComboboxSelected>>", auto_previous)
 
-    def filter_suggestions(entry, all_values):
-        typed = entry.get().strip().lower()
-        entry["values"] = [v for v in all_values if typed in v.lower()] if typed else all_values
+    # Auto suggestions: list opens by itself while typing, click a name.
+    def attach_suggestions(entry, get_values, on_pick):
+        box = {"win": None, "list": None}
+        def hide():
+            if box["win"] is not None:
+                box["win"].destroy(); box["win"] = None; box["list"] = None
+        def show(_=None):
+            typed = entry.get().strip().lower()
+            if not typed:
+                hide(); return
+            matches = [v for v in get_values() if typed in v.lower()
+                       and v.lower() != typed][:8]
+            if not matches:
+                hide(); return
+            if box["win"] is None:
+                win = tk.Toplevel(root); win.overrideredirect(True)
+                win.attributes("-topmost", True)
+                lst = tk.Listbox(win, font=("Segoe UI", 12), activestyle="none",
+                                 selectbackground=NAVY, selectforeground="white")
+                lst.pack(fill="both", expand=True)
+                box["win"], box["list"] = win, lst
+                lst.bind("<ButtonRelease-1>", pick)
+            lst = box["list"]
+            lst.delete(0, "end")
+            for m in matches:
+                lst.insert("end", m)
+            lst.config(height=len(matches))
+            x = entry.winfo_rootx(); y = entry.winfo_rooty() + entry.winfo_height()
+            box["win"].geometry(f"{entry.winfo_width()}x{len(matches)*26+4}+{x}+{y}")
+            box["win"].lift()
+        def pick(_=None):
+            sel = box["list"].curselection() if box["list"] else ()
+            if sel:
+                value = box["list"].get(sel[0])
+                entry.delete(0, "end"); entry.insert(0, value)
+                hide(); on_pick()
+        entry.bind("<KeyRelease>", show, add="+")
+        entry.bind("<Escape>", lambda _e: hide(), add="+")
+        entry.bind("<FocusOut>", lambda _e: root.after(200, hide), add="+")
 
-    def client_suggestions(_=None):
-        clients = db.conn.execute("SELECT name, phone FROM clients ORDER BY name").fetchall()
-        filter_suggestions(client_e, [f"{c['name']} ({c['phone']})" if c["phone"] else c["name"] for c in clients])
-
-    def item_suggestions(_=None):
-        filter_suggestions(item_e, [r["name"] for r in db.conn.execute("SELECT name FROM items ORDER BY name")])
-
-    client_e.bind("<KeyRelease>", client_suggestions)
-    item_e.bind("<KeyRelease>", item_suggestions)
+    attach_suggestions(client_e,
+                       lambda: [f"{c['name']} ({c['phone']})" if c["phone"] else c["name"]
+                                for c in db.conn.execute("SELECT name, phone FROM clients ORDER BY name")],
+                       auto_previous)
+    attach_suggestions(item_e,
+                       lambda: [r["name"] for r in db.conn.execute("SELECT name FROM items ORDER BY name")],
+                       fill_price)
     phone_e.bind("<FocusOut>", auto_previous)
 
     def delete_selected(_=None):
