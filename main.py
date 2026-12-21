@@ -1531,22 +1531,22 @@ def run_app():
     set_page = pages["Settings"]
     settings_lock = make_lock_panel(set_page, "Settings Band Hain")
     settings_content = tk.Frame(set_page, bg=GREY_BG)
-    left = tk.Frame(settings_content, bg=GREY_BG); left.pack(side="left", fill="both", expand=True)
+    left = tk.Frame(settings_content, bg=GREY_BG); left.pack(fill="x", padx=6)
     right_col = tk.Frame(settings_content, bg=GREY_BG)
-    right_col.pack(side="right", anchor="n", padx=12, pady=8)
+    right_col.pack(fill="x", padx=6, pady=(4, 0))
+    pin_box = tk.Frame(right_col, bg=GREY_BG); pin_box.pack(fill="x")
     right = tk.Frame(right_col, bg="white", bd=1, relief="solid")
-    right.pack(fill="x", ipadx=14, ipady=8)
-    tk.Label(right, text="Software by", bg="white", fg="#666666", font=("Segoe UI", 11, "bold")).pack(anchor="w")
-    tk.Label(right, text="Samar Sunny", bg="white", fg=NAVY, font=("Segoe UI", 19, "bold")).pack(anchor="w", pady=2)
-    tk.Label(right, text="To purchase this software, contact:", bg="white", font=("Segoe UI", 11)).pack(anchor="w", pady=(10, 4))
-    tk.Label(right, text="samar.sunny34@gmail.com", bg="white", font=("Segoe UI", 12, "bold")).pack(anchor="w")
-    tk.Label(right, text="03052503676", bg="white", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=4)
-    tk.Label(right, text="Billing App for Shops", bg="white", fg="#666666", font=("Segoe UI", 11)).pack(anchor="w", pady=(10, 0))
+    right.pack(fill="x", pady=(8, 0), ipady=4)
+    tk.Label(right, text="Software by  Samar Sunny   ·   To purchase this software, contact:  "
+                         "samar.sunny34@gmail.com   ·   03052503676   ·   Billing App for Shops",
+             bg="white", fg=NAVY, font=("Segoe UI", 10, "bold")).pack()
 
     set_entries = {}
+    shop_row = tk.Frame(left, bg=GREY_BG); shop_row.pack(fill="x")
     for label, key in [("Shop Name", "shop_name"), ("Shop Phone", "shop_phone"), ("Shop Address", "shop_address")]:
-        tk.Label(left, text=label, bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(3, 0))
-        e = tk.Entry(left, font=("Segoe UI", 10), width=52); e.pack(anchor="w", ipady=2)
+        f = tk.Frame(shop_row, bg=GREY_BG); f.pack(side="left", expand=True, fill="x", padx=3)
+        tk.Label(f, text=label, bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        e = tk.Entry(f, font=("Segoe UI", 10)); e.pack(fill="x", ipady=2)
         set_entries[key] = e
     toggles = {}
     for label, desc, key in [
@@ -1621,12 +1621,12 @@ def run_app():
               command=load_sample).pack(side="left", padx=3, ipady=4, ipadx=10)
 
     # ----- PIN management (inside Settings, so it is itself locked) -----
-    tk.Label(right_col, text="PIN Lock (Optional)", bg=GREY_BG, fg=NAVY,
-             font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(14, 1))
-    pin_status_lbl = tk.Label(right_col, text="", bg=GREY_BG, fg="#666666",
-                              font=("Segoe UI", 10), wraplength=330, justify="left")
+    tk.Label(pin_box, text="PIN Lock (Optional)", bg=GREY_BG, fg=NAVY,
+             font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(2, 0))
+    pin_status_lbl = tk.Label(pin_box, text="", bg=GREY_BG, fg="#666666",
+                              font=("Segoe UI", 10), wraplength=900, justify="left")
     pin_status_lbl.pack(anchor="w")
-    pin_row = tk.Frame(right_col, bg=GREY_BG); pin_row.pack(anchor="w", pady=4)
+    pin_row = tk.Frame(pin_box, bg=GREY_BG); pin_row.pack(anchor="w", pady=4)
     pin_entries = {}
     for label, key in [("Current PIN", "current"), ("New PIN (4 number)", "new"),
                        ("New PIN Dobara", "confirm")]:
@@ -1636,11 +1636,11 @@ def run_app():
                      show="•", validate="key", validatecommand=digits_only(4))
         e.pack(ipady=3)
         pin_entries[key] = e
-    pin_msg_lbl = tk.Label(right_col, text="", bg=GREY_BG, fg=RED,
-                           font=("Segoe UI", 10, "bold"), wraplength=330, justify="left")
+    pin_msg_lbl = tk.Label(pin_box, text="", bg=GREY_BG, fg=RED,
+                           font=("Segoe UI", 10, "bold"), wraplength=900, justify="left")
     pin_msg_lbl.pack(anchor="w")
-    recovery_lbl = tk.Label(right_col, text="", bg="#e8f5e9", fg=GREEN,
-                            font=("Segoe UI", 12, "bold"), wraplength=330, justify="left")
+    recovery_lbl = tk.Label(pin_box, text="", bg="#e8f5e9", fg=GREEN,
+                            font=("Segoe UI", 12, "bold"), wraplength=900, justify="left")
 
     def show_recovery_code(code):
         recovery_lbl.config(
@@ -1702,7 +1702,7 @@ def run_app():
             e.delete(0, "end")
         refresh_pin_section(); refresh_lock_ui(); refresh_items()
 
-    pin_btns = tk.Frame(right_col, bg=GREY_BG); pin_btns.pack(anchor="w", pady=4, fill="x")
+    pin_btns = tk.Frame(pin_box, bg=GREY_BG); pin_btns.pack(anchor="w", pady=4, fill="x")
     for i, (text, action) in enumerate([("Set PIN", "set"), ("Change", "change"),
                                         ("Remove", "remove"), ("Recovery Code", "recovery")]):
         tk.Button(pin_btns, text=text, font=("Segoe UI", 10, "bold"),
