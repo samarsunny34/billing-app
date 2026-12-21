@@ -1220,8 +1220,6 @@ def run_app():
     for e in (s_name, s_stock, s_purchase, s_sale):
         e.bind("<Return>", lambda _e: save_item(False))
     btns = tk.Frame(items_page, bg=GREY_BG); btns.pack(fill="x", pady=6)
-    tk.Button(btns, text="WhatsApp Bill", bg="#1FA855", fg="white", font=("Segoe UI", 12, "bold"),
-              command=lambda: whatsapp_bill()).pack(side="left", padx=3, ipady=4, ipadx=10)
     tk.Button(btns, text="Delete Selected Item", font=("Segoe UI", 12),
               command=delete_item).pack(side="left", padx=3, ipady=4, ipadx=10)
     tk.Button(btns, text="Backup Data", bg=GREEN, fg="white", font=("Segoe UI", 12, "bold"),
