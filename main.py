@@ -1081,21 +1081,17 @@ def run_app():
         webbrowser.open(f"https://wa.me/{digits}?text={urllib.parse.quote(msg)}")
 
     btns = tk.Frame(bill_page, bg=GREY_BG); btns.pack(fill="x", pady=4)
-    tk.Button(btns, text="Save Bill", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
-              command=save_bill).pack(side="left", padx=3, ipady=4, ipadx=16)
     save_wa_btn = tk.Button(btns, text="Save + WhatsApp", bg="#1FA855", fg="white",
                             font=("Segoe UI", 12, "bold"), command=lambda: save_bill("whatsapp"))
     save_print_btn = tk.Button(btns, text="Save + Print", bg="#5B4CAD", fg="white",
                                font=("Segoe UI", 12, "bold"), command=lambda: save_bill("print"))
     def refresh_save_buttons():
         save_wa_btn.pack_forget(); save_print_btn.pack_forget()
+        # Only two save buttons: Save + WhatsApp (Settings se ON/OFF)
+        # and Save + Print (hamesha).
+        save_print_btn.pack(side="left", padx=3, ipady=4, ipadx=16)
         if db.get("save_whatsapp_btn", "1") == "1":
-            save_wa_btn.pack(side="left", padx=3, ipady=4, ipadx=12, after=btns.winfo_children()[0])
-        if db.get("save_print_btn", "1") == "1":
-            anchor = save_wa_btn if db.get("save_whatsapp_btn", "1") == "1" else btns.winfo_children()[0]
-            save_print_btn.pack(side="left", padx=3, ipady=4, ipadx=12, after=anchor)
-    tk.Button(btns, text="Print Half A4 (A5)", font=("Segoe UI", 12),
-              command=lambda: print_bill()).pack(side="left", padx=3, ipady=4, ipadx=10)
+            save_wa_btn.pack(side="left", padx=3, ipady=4, ipadx=16, before=save_print_btn)
     tk.Button(btns, text="Delete Selected Item", font=("Segoe UI", 12),
               command=delete_selected).pack(side="left", padx=3, ipady=4, ipadx=10)
     tk.Button(btns, text="New Bill", font=("Segoe UI", 12),
@@ -1541,7 +1537,6 @@ def run_app():
         ("Show Purchase Price on Product Page", "OFF hides the whole purchase price column on Saved Items page", "show_purchase"),
         ("Reduce Stock on Save Bill", "Stock quantity decreases automatically when bill is saved", "reduce_stock"),
         ("Show Save + WhatsApp Button on Bill Page", "One button saves the bill and sends it on WhatsApp", "save_whatsapp_btn"),
-        ("Show Save + Print Button on Bill Page", "One button saves the bill and prints it", "save_print_btn"),
     ]:
         v = tk.BooleanVar()
         tk.Checkbutton(left, text=label, variable=v, bg=GREY_BG,
