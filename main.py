@@ -1017,8 +1017,11 @@ def run_app():
         state["saved_id"] = bid
         saved_items = list(bill_items)
         clear_bill()
-        if action == "whatsapp":
+        if action == "whatsapp" and db.get("save_whatsapp_btn", "1") == "1":
             whatsapp_bill(saved_items, b)
+        elif action == "whatsapp":
+            # WhatsApp OFF in Settings: this button only saves the bill.
+            messagebox.showinfo("Saved", f"Bill {b['bill_no']} saved.")
         elif action == "print":
             print_bill(saved_items, b)
         else:
@@ -1090,8 +1093,7 @@ def run_app():
         # Only two save buttons: Save + WhatsApp (Settings se ON/OFF)
         # and Save + Print (hamesha).
         save_print_btn.pack(side="left", padx=3, ipady=4, ipadx=16)
-        if db.get("save_whatsapp_btn", "1") == "1":
-            save_wa_btn.pack(side="left", padx=3, ipady=4, ipadx=16, before=save_print_btn)
+        save_wa_btn.pack(side="left", padx=3, ipady=4, ipadx=16, before=save_print_btn)
     tk.Button(btns, text="Delete Selected Item", font=("Segoe UI", 12),
               command=delete_selected).pack(side="left", padx=3, ipady=4, ipadx=10)
     tk.Button(btns, text="New Bill", font=("Segoe UI", 12),
@@ -1536,7 +1538,7 @@ def run_app():
     for label, desc, key in [
         ("Show Purchase Price on Product Page", "OFF hides the whole purchase price column on Saved Items page", "show_purchase"),
         ("Reduce Stock on Save Bill", "Stock quantity decreases automatically when bill is saved", "reduce_stock"),
-        ("Show Save + WhatsApp Button on Bill Page", "One button saves the bill and sends it on WhatsApp", "save_whatsapp_btn"),
+        ("WhatsApp Bhejna ON/OFF (Save + WhatsApp Button)", "ON: Save + WhatsApp button bill save karke WhatsApp bhejega. OFF: wohi button sirf bill save karega", "save_whatsapp_btn"),
     ]:
         v = tk.BooleanVar()
         tk.Checkbutton(left, text=label, variable=v, bg=GREY_BG,
