@@ -1038,8 +1038,6 @@ def run_app():
               command=save_bill).pack(side="left", padx=3, ipady=4, ipadx=16)
     tk.Button(btns, text="Print Half A4 (A5)", font=("Segoe UI", 12),
               command=lambda: print_bill()).pack(side="left", padx=3, ipady=4, ipadx=10)
-    tk.Button(btns, text="WhatsApp Bill", bg="#1FA855", fg="white", font=("Segoe UI", 12, "bold"),
-              command=lambda: whatsapp_bill()).pack(side="left", padx=3, ipady=4, ipadx=10)
     tk.Button(btns, text="Delete Selected Item", font=("Segoe UI", 12),
               command=delete_selected).pack(side="left", padx=3, ipady=4, ipadx=10)
     tk.Button(btns, text="New Bill", font=("Segoe UI", 12),
@@ -1302,9 +1300,42 @@ def run_app():
     tk.Button(btns, text="Open Selected Bill", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
               command=open_old).pack(side="left", padx=3, ipady=4, ipadx=12)
     def whatsapp_old():
-        bill, items = selected_bill()
-        if bill:
-            whatsapp_bill(items, bill)
+        sel = old_tree.selection()
+        if not sel:
+            messagebox.showwarning("Old Bills", "Select a bill first. Hold Ctrl and click to select many bills.")
+            return
+        shop = {"shop_name": db.get("shop_name"), "shop_phone": db.get("shop_phone"),
+                "shop_address": db.get("shop_address")}
+        by_client = {}
+        skipped = []
+        for bid in sel:
+            bill = dict(db.conn.execute("SELECT * FROM bills WHERE id=?", (bid,)).fetchone())
+            items = [dict(r) for r in db.conn.execute(
+                "SELECT name,qty,price,purchase,page FROM bill_items WHERE bill_id=? ORDER BY id", (bid,))]
+            digits = "".join(ch for ch in str(bill.get("phone", "")) if ch.isdigit())
+            if digits.startswith("0"):
+                digits = "92" + digits[1:]
+            if len(digits) < 11:
+                skipped.append(bill["bill_no"]); continue
+            path = os.path.join(APP_DIR, f"{bill['bill_no']}.pdf")
+            make_pdf(path, shop, bill, items)
+            by_client.setdefault(digits, {"client": bill["client"], "bills": []})["bills"].append((bill, path))
+        if not by_client:
+            messagebox.showwarning("WhatsApp", "No selected bill has a proper client phone number.")
+            return
+        pdf_list = []
+        for digits, data in by_client.items():
+            lines = [f"Assalam o Alaikum {data['client']}, your bill(s) from {shop['shop_name']}:"]
+            for bill, path in data["bills"]:
+                lines.append(f"{bill['bill_no']}: Grand Total {money(bill['grand'])} PKR, "
+                             f"Paid {money(bill['paid'])} PKR, Balance {money(bill['balance'])} PKR")
+                pdf_list.append(path)
+            lines.append("Bill PDF(s) attached.")
+            webbrowser.open(f"https://wa.me/{digits}?text={urllib.parse.quote(chr(10).join(lines))}")
+        note = f"\n\nSkipped (no proper number): {', '.join(skipped)}" if skipped else ""
+        messagebox.showinfo("WhatsApp Bills",
+                            "WhatsApp chat(s) opened. Attach these PDF file(s) in the chat, then press Send:\n"
+                            + "\n".join(pdf_list) + note)
     tk.Button(btns, text="WhatsApp Bill", bg="#1FA855", fg="white", font=("Segoe UI", 12, "bold"),
               command=whatsapp_old).pack(side="left", padx=3, ipady=4, ipadx=12)
     def client_balances():
