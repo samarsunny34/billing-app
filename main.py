@@ -725,7 +725,11 @@ def run_app():
     # ---------------- Bill page ----------------
     bill_page = pages["Bill"]
     row = tk.Frame(bill_page, bg=GREY_BG); row.pack(fill="x")
-    f, client_e = field(row, "Client Name"); f.pack(side="left", expand=True, fill="x", padx=3)
+    f = tk.Frame(row, bg=GREY_BG)
+    tk.Label(f, text="Client Name", bg=GREY_BG, font=("Segoe UI", 11, "bold")).pack()
+    client_e = ttk.Combobox(f, font=("Segoe UI", 12))
+    client_e.pack(fill="x", ipady=3)
+    f.pack(side="left", expand=True, fill="x", padx=3)
     f, phone_e = field(row, "Client Phone"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, billno_e = field(row, "Bill Number"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, billdate_e = field(row, "Bill Date"); f.pack(side="left", expand=True, fill="x", padx=3)
@@ -783,6 +787,8 @@ def run_app():
         sum_vars["Balance Remaining"].set(f"{money(bal)} PKR")
         names = [r["name"] for r in db.conn.execute("SELECT name FROM items ORDER BY name")]
         item_e["values"] = names
+        clients = db.conn.execute("SELECT name, phone FROM clients ORDER BY name").fetchall()
+        client_e["values"] = [f"{c['name']} ({c['phone']})" if c["phone"] else c["name"] for c in clients]
 
     def fill_price(_=None):
         row = db.conn.execute("SELECT sale FROM items WHERE name=? COLLATE NOCASE", (item_e.get().strip(),)).fetchone()
@@ -864,15 +870,43 @@ def run_app():
     for label in ("Discount", "Previous Balance", "Amount Paid"):
         sum_vars[label].bind("<KeyRelease>", lambda _e: refresh_bill())
 
+    def clean_client_name():
+        raw = client_e.get().strip()
+        if raw.endswith(")") and " (" in raw:
+            name, phone = raw.rsplit(" (", 1)
+            phone = phone[:-1].strip()
+            if db.find_client(name.strip(), phone):
+                return name.strip(), phone
+        return raw, phone_e.get().strip()
+
     def auto_previous(_=None):
-        bal = db.previous_balance(client_e.get(), phone_e.get())
-        crow = db.find_client(client_e.get(), phone_e.get())
+        cname, cphone = clean_client_name()
+        if cname != client_e.get().strip():
+            client_e.delete(0, "end"); client_e.insert(0, cname)
+            phone_e.delete(0, "end"); phone_e.insert(0, cphone)
+        bal = db.previous_balance(cname, cphone)
+        crow = db.find_client(cname, cphone)
         client_id_lbl.config(text=f"Client ID: {db.client_code(crow['id'])}" if crow else "New client - ID will be created on save")
         sum_vars["Previous Balance"].delete(0, "end")
         sum_vars["Previous Balance"].insert(0, money(bal))
         refresh_bill()
 
     client_e.bind("<FocusOut>", auto_previous)
+    client_e.bind("<<ComboboxSelected>>", auto_previous)
+
+    def filter_suggestions(entry, all_values):
+        typed = entry.get().strip().lower()
+        entry["values"] = [v for v in all_values if typed in v.lower()] if typed else all_values
+
+    def client_suggestions(_=None):
+        clients = db.conn.execute("SELECT name, phone FROM clients ORDER BY name").fetchall()
+        filter_suggestions(client_e, [f"{c['name']} ({c['phone']})" if c["phone"] else c["name"] for c in clients])
+
+    def item_suggestions(_=None):
+        filter_suggestions(item_e, [r["name"] for r in db.conn.execute("SELECT name FROM items ORDER BY name")])
+
+    client_e.bind("<KeyRelease>", client_suggestions)
+    item_e.bind("<KeyRelease>", item_suggestions)
     phone_e.bind("<FocusOut>", auto_previous)
 
     def delete_selected(_=None):
