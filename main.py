@@ -159,7 +159,7 @@ class DB:
         )
         defaults = {
             "shop_name": "My Shop", "shop_phone": "", "shop_address": "",
-            "show_purchase": "0", "reduce_stock": "1", "save_whatsapp_btn": "1", "save_print_btn": "1",
+            "show_purchase": "0", "reduce_stock": "1", "save_whatsapp_btn": "1", "save_print_btn": "1", "theme": "white", "enter_action": "whatsapp",
             "low_stock": "20", "next_bill": "1",
             # Optional PIN: empty = no PIN (default). Only salted hashes
             # are ever stored, never the PIN or recovery code itself.
@@ -1100,8 +1100,8 @@ def run_app():
         save_wa_btn.pack_forget(); save_print_btn.pack_forget()
         # Only two save buttons: Save + WhatsApp (Settings se ON/OFF)
         # and Save + Print (hamesha).
-        save_print_btn.pack(side="right", padx=3, ipady=6, ipadx=20)
-        save_wa_btn.pack(side="right", padx=3, ipady=6, ipadx=20, before=save_print_btn)
+        save_print_btn.pack(side="right", padx=3, ipady=3, ipadx=14)
+        save_wa_btn.pack(side="right", padx=3, ipady=3, ipadx=14, before=save_print_btn)
     tk.Button(btns, text="New Bill", font=("Segoe UI", 12),
               command=clear_bill).pack(side="left", padx=3, ipady=4, ipadx=10)
     page_lbl = tk.Label(btns, text="Page 1", bg=GREY_BG, font=("Segoe UI", 11, "bold"))
@@ -1113,6 +1113,15 @@ def run_app():
         item_e.focus_set()
 
     add_page_btn.config(command=add_page)
+
+    def enter_save(_=None):
+        action = db.get("enter_action", "whatsapp")
+        if action in ("whatsapp", "print") and bill_items:
+            save_bill(action)
+        return "break"
+    for _e in (client_e, phone_e, billno_e, billdate_e,
+               sum_vars["Discount"], sum_vars["Previous Balance"], sum_vars["Amount Paid"]):
+        _e.bind("<Return>", enter_save)
 
     # ---------------- Saved Items page ----------------
     items_page = pages["Saved Items"]
@@ -1553,6 +1562,15 @@ def run_app():
     tk.Label(left, text="Low Stock Alert When Qty Is Or Less", bg=GREY_BG,
              font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(8, 1))
     low_e = tk.Entry(left, font=("Segoe UI", 11), width=16); low_e.pack(anchor="w", ipady=3)
+    tk.Label(left, text="Theme", bg=GREY_BG, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(10, 1))
+    theme_e = ttk.Combobox(left, values=["White Theme", "Dark Theme"], state="readonly",
+                           font=("Segoe UI", 11), width=24)
+    theme_e.pack(anchor="w", ipady=3)
+    tk.Label(left, text="Enter Dabane Par (Bill Page)", bg=GREY_BG,
+             font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(10, 1))
+    enter_e = ttk.Combobox(left, values=["Save + WhatsApp", "Save + Print", "Band (Kuch Na Ho)"],
+                           state="readonly", font=("Segoe UI", 11), width=24)
+    enter_e.pack(anchor="w", ipady=3)
 
     def refresh_settings():
         if pin_locked():
@@ -1569,6 +1587,9 @@ def run_app():
         for key, v in toggles.items():
             v.set(db.get(key, "1" if key in ("save_whatsapp_btn", "save_print_btn") else "0") == "1")
         low_e.delete(0, "end"); low_e.insert(0, db.get("low_stock", "20"))
+        theme_e.set("Dark Theme" if db.get("theme", "white") == "dark" else "White Theme")
+        enter_e.set({"whatsapp": "Save + WhatsApp", "print": "Save + Print"}.get(
+            db.get("enter_action", "whatsapp"), "Band (Kuch Na Ho)"))
 
     def save_settings():
         for key, e in set_entries.items():
@@ -1576,6 +1597,10 @@ def run_app():
         for key, v in toggles.items():
             db.set(key, "1" if v.get() else "0")
         db.set("low_stock", str(int(num(low_e.get(), 20))))
+        db.set("theme", "dark" if theme_e.get() == "Dark Theme" else "white")
+        db.set("enter_action", {"Save + WhatsApp": "whatsapp", "Save + Print": "print"}.get(
+            enter_e.get(), "off"))
+        apply_theme()
         refresh_header(); refresh_items(); refresh_bill()
         messagebox.showinfo("Settings", "Settings saved.")
 
@@ -1686,12 +1711,112 @@ def run_app():
                       row=0, column=i, sticky="ew", padx=2, ipady=4, ipadx=4)
         pin_btns.columnconfigure(i, weight=1)
 
+
+    # ---------------- Theme (White / Dark) ----------------
+    DARK_MAP = {"#f0f2f5": "#1b1f26", "white": "#262c36", "#ffffff": "#262c36",
+                "black": "#e8ecf1", "#666666": "#a7b0bc", "#0d47a1": "#1565c0"}
+    LIGHT_MAP = {v: k for k, v in DARK_MAP.items()}
+    LIGHT_MAP["#1565c0"] = "#0d47a1"
+
+    def apply_theme():
+        dark = db.get("theme", "white") == "dark"
+        mapping = DARK_MAP if dark else LIGHT_MAP
+        def walk(w):
+            for opt in ("bg", "fg", "activebackground", "activeforeground",
+                        "selectbackground", "selectforeground", "insertbackground"):
+                try:
+                    cur = str(w.cget(opt)).lower()
+                except Exception:
+                    continue
+                if cur in mapping:
+                    try:
+                        w.config(**{opt: mapping[cur]})
+                    except Exception:
+                        pass
+            for child in w.winfo_children():
+                walk(child)
+        walk(root)
+        bg = "#1b1f26" if dark else "#f0f2f5"
+        fg = "#e8ecf1" if dark else "#111111"
+        field_bg = "#262c36" if dark else "white"
+        style.configure("Treeview", background=field_bg, fieldbackground=field_bg, foreground=fg)
+        style.configure("Treeview.Heading", background="#1565c0" if dark else "#dbe4f0",
+                        foreground="white" if dark else "#0d47a1")
+        style.configure("TCombobox", fieldbackground=field_bg, background=field_bg, foreground=fg)
+        root.configure(bg=bg)
+        show(current_page["name"])
+
+    # ---------------- Login front page (optional, PIN only) ----------------
+    login_page = tk.Frame(root, bg=GREY_BG)
+    login_inner = tk.Frame(login_page, bg="white", bd=1, relief="solid")
+    login_inner.place(relx=0.5, rely=0.5, anchor="center", width=440)
+    tk.Label(login_inner, text=db.get("shop_name", "My Shop"), bg="white", fg=NAVY,
+             font=("Segoe UI", 26, "bold")).pack(pady=(28, 2))
+    tk.Label(login_inner, text="Billing App for Shops", bg="white", fg="#666666",
+             font=("Segoe UI", 12)).pack()
+    tk.Label(login_inner, text="PIN likhen", bg="white", font=("Segoe UI", 12, "bold")).pack(pady=(22, 4))
+    login_pin = tk.Entry(login_inner, font=("Segoe UI", 20, "bold"), width=10,
+                         justify="center", show="\u2022",
+                         validate="key", validatecommand=digits_only(4))
+    login_pin.pack(ipady=6)
+    login_msg = tk.Label(login_inner, text="", bg="white", fg=RED, font=("Segoe UI", 11, "bold"))
+    login_msg.pack(pady=6)
+    login_rec_box = tk.Frame(login_inner, bg="white")
+    tk.Label(login_rec_box, text="Recovery code (8 number)", bg="white",
+             font=("Segoe UI", 11, "bold")).pack()
+    login_rec = tk.Entry(login_rec_box, font=("Segoe UI", 14, "bold"), width=14,
+                         justify="center", validate="key", validatecommand=digits_only(8))
+    login_rec.pack(ipady=4, pady=(2, 6))
+    tk.Label(login_rec_box, text="Naya PIN (4 number)", bg="white",
+             font=("Segoe UI", 11, "bold")).pack()
+    login_new_pin = tk.Entry(login_rec_box, font=("Segoe UI", 14, "bold"), width=10,
+                             justify="center", show="\u2022",
+                             validate="key", validatecommand=digits_only(4))
+    login_new_pin.pack(ipady=4, pady=(2, 6))
+
+    def close_login():
+        login_page.place_forget()
+        pin_state["unlocked"] = True
+        refresh_lock_ui(); show("Bill")
+
+    def try_login(_=None):
+        if db.verify_pin(login_pin.get()):
+            login_pin.delete(0, "end"); close_login()
+        else:
+            login_msg.config(text="Ghalat PIN. Dobara try karen.")
+            login_pin.delete(0, "end")
+
+    def try_login_recovery():
+        try:
+            code = db.reset_pin_with_recovery(login_rec.get(), login_new_pin.get())
+        except ValueError:
+            login_msg.config(text="Recovery code ya naya PIN ghalat hai.")
+            return
+        login_msg.config(fg=GREEN, text=f"PIN reset ho gaya. Naya recovery code: {code} - kagaz par likh len.")
+        login_rec_box.pack_forget()
+        root.after(2500, close_login)
+
+    tk.Button(login_inner, text="Login", bg=NAVY, fg="white", font=("Segoe UI", 14, "bold"),
+              command=try_login).pack(pady=(4, 6), ipady=6, ipadx=60)
+    tk.Button(login_inner, text="PIN bhool gaye?", font=("Segoe UI", 11),
+              command=lambda: login_rec_box.pack(pady=6)).pack(pady=(0, 4))
+    tk.Button(login_rec_box, text="Recovery Code Se PIN Reset Karen", bg=NAVY, fg="white",
+              font=("Segoe UI", 11, "bold"), command=try_login_recovery).pack(pady=4, ipady=4, ipadx=10)
+    tk.Label(login_inner, text="Software by Samar Sunny \u00b7 03052503676", bg="white",
+             fg="#666666", font=("Segoe UI", 10)).pack(pady=(14, 22))
+    login_pin.bind("<Return>", try_login)
+
     refreshers = {"Bill": refresh_bill, "Saved Items": refresh_items, "Old Bills": refresh_old,
                   "Report": refresh_report, "Settings": refresh_settings}
     refresh_header()
     billno_e.insert(0, db.next_bill_no())
     refresh_bill()
     show("Bill")
+    apply_theme()
+    if db.pin_is_set():
+        login_page.place(relx=0, rely=0, relwidth=1, relheight=1)
+        login_page.lift()
+        login_pin.focus_set()
     root.mainloop()
 
 
