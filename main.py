@@ -12,6 +12,8 @@ import shutil
 import sqlite3
 import sys
 import time
+import urllib.parse
+import webbrowser
 from datetime import date, datetime
 
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0])) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
@@ -972,11 +974,38 @@ def run_app():
             pass
         messagebox.showinfo("Print Half A4 (A5)", f"Bill PDF created:\n{path}\n\nPrint it with paper size A5 (half of A4).")
 
+    def whatsapp_bill(items=None, bill=None):
+        items = bill_items if items is None else items
+        bill = current_bill_dict() if bill is None else bill
+        if not items:
+            messagebox.showwarning("WhatsApp", "Add at least one item first.")
+            return
+        digits = "".join(ch for ch in str(bill.get("phone", "")) if ch.isdigit())
+        if digits.startswith("0"):
+            digits = "92" + digits[1:]
+        if len(digits) < 11:
+            messagebox.showwarning("WhatsApp", "Write the client phone number first (like 03001234567).")
+            return
+        shop = {"shop_name": db.get("shop_name"), "shop_phone": db.get("shop_phone"),
+                "shop_address": db.get("shop_address")}
+        path = os.path.join(APP_DIR, f"{bill['bill_no']}.pdf")
+        make_pdf(path, shop, bill, items)
+        msg = (f"Assalam o Alaikum {bill['client']}, your bill {bill['bill_no']} from "
+               f"{shop['shop_name']}: Grand Total {money(bill['grand'])} PKR, "
+               f"Amount Paid {money(bill['paid'])} PKR, Balance Remaining {money(bill['balance'])} PKR. "
+               f"Bill PDF is attached.")
+        webbrowser.open(f"https://wa.me/{digits}?text={urllib.parse.quote(msg)}")
+        messagebox.showinfo("WhatsApp Bill",
+                            f"WhatsApp chat opened for {bill['client']}.\n\n"
+                            f"Attach this PDF file in the chat, then press Send:\n{path}")
+
     btns = tk.Frame(bill_page, bg=GREY_BG); btns.pack(fill="x", pady=4)
     tk.Button(btns, text="Save Bill", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
               command=save_bill).pack(side="left", padx=3, ipady=4, ipadx=16)
     tk.Button(btns, text="Print Half A4 (A5)", font=("Segoe UI", 12),
               command=lambda: print_bill()).pack(side="left", padx=3, ipady=4, ipadx=10)
+    tk.Button(btns, text="WhatsApp Bill", bg="#1FA855", fg="white", font=("Segoe UI", 12, "bold"),
+              command=lambda: whatsapp_bill()).pack(side="left", padx=3, ipady=4, ipadx=10)
     tk.Button(btns, text="Delete Selected Item", font=("Segoe UI", 12),
               command=delete_selected).pack(side="left", padx=3, ipady=4, ipadx=10)
     tk.Button(btns, text="New Bill", font=("Segoe UI", 12),
@@ -1159,6 +1188,8 @@ def run_app():
     for e in (s_name, s_stock, s_purchase, s_sale):
         e.bind("<Return>", lambda _e: save_item(False))
     btns = tk.Frame(items_page, bg=GREY_BG); btns.pack(fill="x", pady=6)
+    tk.Button(btns, text="WhatsApp Bill", bg="#1FA855", fg="white", font=("Segoe UI", 12, "bold"),
+              command=lambda: whatsapp_bill()).pack(side="left", padx=3, ipady=4, ipadx=10)
     tk.Button(btns, text="Delete Selected Item", font=("Segoe UI", 12),
               command=delete_item).pack(side="left", padx=3, ipady=4, ipadx=10)
     tk.Button(btns, text="Backup Data", bg=GREEN, fg="white", font=("Segoe UI", 12, "bold"),
@@ -1236,6 +1267,12 @@ def run_app():
     btns = tk.Frame(old_page, bg=GREY_BG); btns.pack(fill="x", pady=6)
     tk.Button(btns, text="Open Selected Bill", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
               command=open_old).pack(side="left", padx=3, ipady=4, ipadx=12)
+    def whatsapp_old():
+        bill, items = selected_bill()
+        if bill:
+            whatsapp_bill(items, bill)
+    tk.Button(btns, text="WhatsApp Bill", bg="#1FA855", fg="white", font=("Segoe UI", 12, "bold"),
+              command=whatsapp_old).pack(side="left", padx=3, ipady=4, ipadx=12)
     def client_balances():
         win = tk.Toplevel(root)
         win.title("Client Balances - Total Remaining Per Client")
