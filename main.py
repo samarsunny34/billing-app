@@ -285,6 +285,8 @@ class DB:
         name = str(name or "").strip()
         if not name:
             raise ValueError("Write item name first.")
+        if num(purchase) > 0 and num(sale) < num(purchase):
+            raise ValueError(f"Sale price {money(sale)} PKR purchase price {money(purchase)} PKR se kam hai.")
         barcode = self._check_barcode_free(barcode)
         try:
             cur = self.conn.execute(
@@ -398,11 +400,11 @@ class DB:
 
 
 def make_pdf(path, shop, bill, items):
-    """Minimal A5 (half A4) PDF, one page per 20 items. No external libraries."""
+    """Minimal A5 (half A4) PDF, one page per 28 items. No external libraries."""
     def esc(s):
         return str(s).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
-    pages = [items[i:i + 20] for i in range(0, max(len(items), 1), 20)] or [[]]
+    pages = [items[i:i + 28] for i in range(0, max(len(items), 1), 28)] or [[]]
     objects = []
 
     def add(obj):
@@ -417,7 +419,7 @@ def make_pdf(path, shop, bill, items):
         lines = []
 
         def text(x, y, s, size=10, bold=False):
-            lines.append(f"BT /{'FB' if bold else 'F'} {size} Tf {x} {y} Td ({esc(s)}) Tj ET")
+            lines.append(f"0 g BT /{'FB' if bold else 'F'} {size} Tf {x} {y} Td ({esc(s)}) Tj ET")
 
         def right(x, y, s, size=10, bold=False):
             w = len(str(s)) * size * 0.52
@@ -427,38 +429,38 @@ def make_pdf(path, shop, bill, items):
             w = len(str(s)) * size * 0.52
             text((420 - w) / 2, y, s, size, bold)
 
-        y = 555
-        center(y, shop.get("shop_name", ""), 18, True); y -= 18
-        if shop.get("shop_address"):
-            center(y, shop["shop_address"], 10); y -= 14
-        if shop.get("shop_phone"):
-            center(y, f"Phone: {shop['shop_phone']}", 10); y -= 14
-        lines.append(f"0.05 0.28 0.63 RG 2 w 36 {y} m 384 {y} l S"); y -= 20
-        text(36, y, f"Bill No: {bill['bill_no']}" + (f"  (Page {pi+1})" if len(pages) > 1 else ""), 10, True)
-        right(384, y, f"Date: {bill['bill_date']}", 10, True); y -= 16
-        text(36, y, f"Client: {bill['client']}", 10)
-        right(384, y, f"Phone: {bill['phone']}", 10); y -= 22
-        text(36, y, "Item", 10, True); text(240, y, "Qty", 10, True)
-        text(300, y, "Price", 10, True); right(384, y, "Total", 10, True); y -= 8
-        lines.append(f"0.7 g 36 {y} m 384 {y} l S"); y -= 16
+        y = 562
+        center(y, shop.get("shop_name", ""), 17, True); y -= 15
+        shop_line = "  |  ".join(x for x in [shop.get("shop_address", ""),
+                                             f"Phone: {shop['shop_phone']}" if shop.get("shop_phone") else ""] if x)
+        if shop_line:
+            center(y, shop_line, 10, True); y -= 13
+        lines.append(f"0.05 0.28 0.63 RG 2 w 30 {y} m 390 {y} l S"); y -= 16
+        text(30, y, f"Bill No: {bill['bill_no']}" + (f"  (Page {pi+1})" if len(pages) > 1 else ""), 10, True)
+        right(390, y, f"Date: {bill['bill_date']}", 10, True); y -= 14
+        text(30, y, f"Client: {bill['client']}", 10, True)
+        right(390, y, f"Phone: {bill['phone']}", 10, True); y -= 17
+        text(30, y, "Item", 10, True); text(245, y, "Qty", 10, True)
+        text(305, y, "Price", 10, True); right(390, y, "Total", 10, True); y -= 6
+        lines.append(f"0 g 30 {y} m 390 {y} l S"); y -= 14
         for i in page_items:
-            text(36, y, str(i["name"])[:34], 10)
-            text(240, y, money(i["qty"]), 10)
-            text(300, y, money(i["price"]), 10)
-            right(384, y, money(num(i["qty"]) * num(i["price"])), 10)
-            y -= 15
+            text(30, y, str(i["name"])[:38], 10)
+            text(245, y, money(i["qty"]), 10)
+            text(305, y, money(i["price"]), 10)
+            right(390, y, money(num(i["qty"]) * num(i["price"])), 10)
+            y -= 13.5
         if pi == len(pages) - 1:
-            y -= 6
-            lines.append(f"0.7 g 36 {y} m 384 {y} l S"); y -= 18
-            for label, val in [("Subtotal", f"{money(bill['subtotal'])} PKR"),
-                               ("Discount", f"- {money(bill['discount'])} PKR"),
-                               ("Previous Balance", f"+ {money(bill['previous'])} PKR")]:
-                text(220, y, label, 10); right(384, y, val, 10); y -= 16
-            text(220, y, "Grand Total", 12, True); right(384, y, f"{money(bill['grand'])} PKR", 12, True); y -= 18
-            text(220, y, "Amount Paid", 10); right(384, y, f"{money(bill['paid'])} PKR", 10); y -= 16
-            text(220, y, "Balance Remaining", 11, True); right(384, y, f"{money(bill['balance'])} PKR", 11, True); y -= 30
-            center(y, "Thank you for shopping with us!", 10); y -= 15
-            center(y, "Software by Samar Sunny - 03052503676", 8)
+            y -= 4
+            lines.append(f"0 g 30 {y} m 390 {y} l S"); y -= 16
+            # Summary in full-width rows, no empty left side.
+            text(30, y, f"Subtotal: {money(bill['subtotal'])} PKR", 10, True)
+            text(165, y, f"Discount: -{money(bill['discount'])} PKR", 10, True)
+            right(390, y, f"Previous Balance: +{money(bill['previous'])} PKR", 10, True); y -= 17
+            text(30, y, f"Grand Total: {money(bill['grand'])} PKR", 12, True)
+            text(190, y, f"Amount Paid: {money(bill['paid'])} PKR", 10, True)
+            right(390, y, f"Balance Remaining: {money(bill['balance'])} PKR", 12, True); y -= 24
+            center(y, "Thank you for shopping with us!", 10, True); y -= 13
+            center(y, "Software by Samar Sunny - 03052503676", 8, True)
         stream = "\n".join(lines).encode("latin-1", "replace")
         cid = add(b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream")
         content_ids.append(cid)
@@ -844,6 +846,12 @@ def run_app():
             item_e.focus_set()
             return
         saved = db.conn.execute("SELECT purchase FROM items WHERE name=? COLLATE NOCASE", (name,)).fetchone()
+        if saved and num(saved["purchase"]) > 0 and price < num(saved["purchase"]):
+            scan_lbl.config(fg=RED, text=f"Sale price {money(price)} PKR purchase price "
+                                         f"{money(saved['purchase'])} PKR se kam hai - item add nahi hua. "
+                                         f"Kam se kam {money(saved['purchase'])} PKR likhen.")
+            price_e.focus_set(); price_e.select_range(0, "end")
+            return
         bill_items.append({"name": name, "qty": qty, "price": price,
                            "purchase": saved["purchase"] if saved else 0, "page": state["page"]})
         scan_lbl.config(fg=NAVY, text="Barcode: click Item Name box and scan "
