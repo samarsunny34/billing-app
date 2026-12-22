@@ -79,7 +79,8 @@ def add_scanned_item(bill_items, saved, qty=1, page=1):
             line["qty"] = num(line["qty"]) + qty
             return line, False
     line = {"name": saved["name"], "qty": qty, "price": num(saved["sale"]),
-            "purchase": num(saved["purchase"]), "page": page}
+            "purchase": num(saved["purchase"]), "page": page,
+            "unit": saved.get("unit") or "Pcs"}
     bill_items.append(line)
     return line, True
 
@@ -171,6 +172,12 @@ class DB:
         item_cols = [r[1] for r in c.execute("PRAGMA table_info(items)")]
         if "barcode" not in item_cols:
             c.execute("ALTER TABLE items ADD COLUMN barcode TEXT DEFAULT ''")
+        if "unit" not in item_cols:
+            c.execute("ALTER TABLE items ADD COLUMN unit TEXT DEFAULT 'Pcs'")
+        c.execute("UPDATE items SET unit='Pcs' WHERE unit IS NULL OR unit=''")
+        bi_cols = [r[1] for r in c.execute("PRAGMA table_info(bill_items)")]
+        if "unit" not in bi_cols:
+            c.execute("ALTER TABLE bill_items ADD COLUMN unit TEXT DEFAULT 'Pcs'")
         c.execute("UPDATE items SET barcode='' WHERE barcode IS NULL")
         # One barcode = one item. Empty barcodes (loose items) are exempt.
         c.execute(
@@ -283,7 +290,7 @@ class DB:
                 "One barcode can belong to only one item.")
         return barcode
 
-    def add_item(self, name, stock=0, purchase=0, sale=0, barcode=""):
+    def add_item(self, name, stock=0, purchase=0, sale=0, barcode="", unit="Pcs"):
         name = str(name or "").strip()
         if not name:
             raise ValueError("Write item name first.")
@@ -292,14 +299,14 @@ class DB:
         barcode = self._check_barcode_free(barcode)
         try:
             cur = self.conn.execute(
-                "INSERT INTO items(name,stock,purchase,sale,barcode) VALUES(?,?,?,?,?)",
-                (name, num(stock), num(purchase), num(sale), barcode))
+                "INSERT INTO items(name,stock,purchase,sale,barcode,unit) VALUES(?,?,?,?,?,?)",
+                (name, num(stock), num(purchase), num(sale), barcode, unit or "Pcs"))
         except sqlite3.IntegrityError:
             raise ValueError("This item name or barcode already exists. Use Update Selected Item.")
         self.conn.commit()
         return cur.lastrowid
 
-    def update_item(self, item_id, name, stock=0, purchase=0, sale=0, barcode=""):
+    def update_item(self, item_id, name, stock=0, purchase=0, sale=0, barcode="", unit="Pcs"):
         name = str(name or "").strip()
         if not name:
             raise ValueError("Write item name first.")
@@ -312,8 +319,8 @@ class DB:
         barcode = self._check_barcode_free(barcode, exclude_id=item_id)
         try:
             self.conn.execute(
-                "UPDATE items SET name=?,stock=?,purchase=?,sale=?,barcode=? WHERE id=?",
-                (name, num(stock), num(purchase), num(sale), barcode, item_id))
+                "UPDATE items SET name=?,stock=?,purchase=?,sale=?,barcode=?,unit=? WHERE id=?",
+                (name, num(stock), num(purchase), num(sale), barcode, unit or "Pcs", item_id))
         except sqlite3.IntegrityError:
             raise ValueError("This item name or barcode already exists on another item.")
         self.conn.commit()
@@ -403,8 +410,8 @@ class DB:
         bill_id = cur.lastrowid
         for i in items:
             self.conn.execute(
-                "INSERT INTO bill_items(bill_id,name,qty,price,purchase,page) VALUES(?,?,?,?,?,?)",
-                (bill_id, i["name"], num(i["qty"]), num(i["price"]), num(i.get("purchase", 0)), int(i.get("page", 1))),
+                "INSERT INTO bill_items(bill_id,name,qty,price,purchase,page,unit) VALUES(?,?,?,?,?,?,?)",
+                (bill_id, i["name"], num(i["qty"]), num(i["price"]), num(i.get("purchase", 0)), int(i.get("page", 1)), i.get("unit") or "Pcs"),
             )
             if self.get("reduce_stock", "1") == "1":
                 self.conn.execute(
@@ -464,7 +471,7 @@ def make_pdf(path, shop, bill, items):
         lines.append(f"0 g 30 {y} m 390 {y} l S"); y -= 14
         for i in page_items:
             text(30, y, str(i["name"])[:38], 10)
-            text(245, y, money(i["qty"]), 10, True, True)
+            text(245, y, f"{money(i['qty'])} {i.get('unit') or 'Pcs'}", 10, True, True)
             text(305, y, money(i["price"]), 10, True, True)
             right(390, y, money(num(i["qty"]) * num(i["price"])), 10, True, True)
             y -= 13.5
@@ -841,7 +848,7 @@ def run_app():
     def refresh_bill():
         bill_tree.delete(*bill_tree.get_children())
         for i in bill_items:
-            bill_tree.insert("", "end", values=(i["name"], money(i["qty"]), money(i["price"]),
+            bill_tree.insert("", "end", values=(i["name"], f"{money(i['qty'])} {i.get('unit') or 'Pcs'}", money(i["price"]),
                                                 money(num(i["qty"]) * num(i["price"])), i["page"], "✕"))
         sub, grand, bal = bill_totals()
         sum_vars["Subtotal"].set(f"{money(sub)} PKR")
@@ -935,13 +942,14 @@ def run_app():
             return
         if not stock_ok(name, qty):
             return
-        saved = db.conn.execute("SELECT purchase FROM items WHERE name=? COLLATE NOCASE", (name,)).fetchone()
+        saved = db.conn.execute("SELECT purchase, unit FROM items WHERE name=? COLLATE NOCASE", (name,)).fetchone()
         if saved and num(saved["purchase"]) > 0 and price < num(saved["purchase"]):
             scan_lbl.config(fg=RED, text="Sale price is less than purchase price.")
             price_e.focus_set(); price_e.select_range(0, "end")
             return
         bill_items.append({"name": name, "qty": qty, "price": price,
-                           "purchase": saved["purchase"] if saved else 0, "page": state["page"]})
+                           "purchase": saved["purchase"] if saved else 0, "page": state["page"],
+                           "unit": (saved["unit"] if saved else None) or "Pcs"})
         scan_lbl.config(fg=NAVY, text="Barcode: click Item Name box and scan "
                                       "(or type the barcode number and press Enter).")
         clear_add_row()
@@ -1126,7 +1134,7 @@ def run_app():
                  f"*{shop['shop_name']}* - Bill {bill['bill_no']} ({bill['bill_date']})",
                  "----------------"]
         for i in items:
-            lines.append(f"{i['name']} x {money(i['qty'])} @ {money(i['price'])} = "
+            lines.append(f"{i['name']} x {money(i['qty'])} {i.get('unit') or 'Pcs'} @ {money(i['price'])} = "
                          f"{money(num(i['qty']) * num(i['price']))} PKR")
         lines += ["----------------",
                   f"Subtotal: {money(bill['subtotal'])} PKR",
@@ -1193,6 +1201,12 @@ def run_app():
     f, s_name = field(row, "Item Name"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, s_barcode = field(row, "Barcode (scan here)"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, s_stock = field(row, "Qty in Stock"); f.pack(side="left", expand=True, fill="x", padx=3)
+    f = tk.Frame(row, bg=GREY_BG)
+    tk.Label(f, text="Unit", bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack()
+    s_unit = ttk.Combobox(f, values=["Pcs", "Kg", "Gram", "Mann", "Litre", "Dozen"],
+                          state="readonly", font=("Segoe UI", 11))
+    s_unit.set("Pcs"); s_unit.pack(fill="x", ipady=3)
+    f.pack(side="left", expand=True, fill="x", padx=3)
     s_purchase_frame, s_purchase = field(row, "Purchase Price (PKR)")
     s_purchase_frame.pack(side="left", expand=True, fill="x", padx=3)
     s_sale_frame, s_sale = field(row, "Sale Price (PKR)")
@@ -1239,8 +1253,8 @@ def run_app():
             s_purchase_frame.pack(side="left", expand=True, fill="x", padx=3,
                                   before=s_sale_frame)
         # No per-item Profit column here: total profit lives on Report.
-        cols = ["Item Name", "Barcode", "Qty in Stock"]
-        widths = [420, 240, 180]
+        cols = ["Item Name", "Barcode", "Qty in Stock", "Unit"]
+        widths = [380, 220, 160, 100]
         if purchase_visible():
             cols.append("Purchase Price"); widths.append(200)
         cols.append("Sale Price (PKR)"); widths.append(200)
@@ -1250,7 +1264,7 @@ def run_app():
         threshold = num(db.get("low_stock", "20"))
         low = []
         for r in rows:
-            vals = [r["name"], r["barcode"] or "", money(r["stock"])]
+            vals = [r["name"], r["barcode"] or "", money(r["stock"]), r["unit"] or "Pcs"]
             if purchase_visible():
                 vals.append(money(r["purchase"]))
             vals.append(money(r["sale"]))
@@ -1277,6 +1291,7 @@ def run_app():
                          (s_purchase, "" if pin_locked() else money(r["purchase"])),
                          (s_sale, money(r["sale"]))]:
                 e.delete(0, "end"); e.insert(0, v)
+            s_unit.set(r["unit"] or "Pcs")
 
     def save_item(update=False):
         name = s_name.get().strip()
@@ -1293,11 +1308,11 @@ def run_app():
                 # Locked: purchase=None keeps the stored purchase price.
                 db.update_item(sel[0], name, s_stock.get(),
                                None if pin_locked() else s_purchase.get(),
-                               s_sale.get(), s_barcode.get())
+                               s_sale.get(), s_barcode.get(), s_unit.get())
             else:
                 db.add_item(name, s_stock.get(),
                             0 if pin_locked() else s_purchase.get(),
-                            s_sale.get(), s_barcode.get())
+                            s_sale.get(), s_barcode.get(), s_unit.get())
         except ValueError as exc:
             # Inline message, no popup (duplicate name/barcode etc.).
             item_status_lbl.config(text=str(exc))
@@ -1316,6 +1331,7 @@ def run_app():
                          (s_purchase, "" if pin_locked() else money(row["purchase"])),
                          (s_sale, money(row["sale"]))]:
                 e.delete(0, "end"); e.insert(0, v)
+            s_unit.set(r["unit"] or "Pcs")
             item_status_lbl.config(
                 text=f"Barcode already saved for '{row['name']}'. "
                      "Change anything and press Update Selected Item.")
