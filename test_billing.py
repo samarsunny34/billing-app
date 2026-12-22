@@ -88,7 +88,7 @@ def test_unknown_barcode_then_saved_and_scannable():
         db.add_item("New Biscuits",0,0,100,barcode="8964009999999")
         saved=db.find_item_by_barcode("8964009999999")
         bill=[]; add_scanned_item(bill,dict(saved))
-        assert bill[0]=={"name":"New Biscuits","qty":1,"price":100.0,"purchase":0.0,"page":1}
+        assert bill[0]=={"name":"New Biscuits","qty":1,"price":100.0,"purchase":0.0,"page":1,"unit":"Pcs"}
         db.conn.close()
 
 def test_old_db_without_barcode_migrates_without_data_loss():
