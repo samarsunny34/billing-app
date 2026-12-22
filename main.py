@@ -525,6 +525,60 @@ def make_pdf(path, shop, bill, items):
     return path
 
 
+def make_report_pdf(path, title_lines, body_lines):
+    """A4 report PDF from text lines. body_lines: (text, size, bold)."""
+    def esc(s):
+        return str(s).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    per_page = 48
+    chunks = [body_lines[i:i + per_page] for i in range(0, max(len(body_lines), 1), per_page)] or [[]]
+    objects = []
+    def add(obj):
+        objects.append(obj if isinstance(obj, bytes) else obj.encode("latin-1", "replace"))
+        return len(objects)
+    font = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    font_b = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>")
+    content_ids = []
+    for chunk in chunks:
+        lines = []
+        y = 800
+        for t in title_lines:
+            w = len(str(t)) * 8
+            lines.append(f"0 g BT /FB 15 Tf {(595 - w) / 2:.0f} {y} Td ({esc(t)}) Tj ET")
+            y -= 20
+        y -= 6
+        lines.append(f"0.05 0.28 0.63 RG 2 w 40 {y} m 555 {y} l S")
+        y -= 22
+        for text, size, bold in chunk:
+            fname = "FB" if bold else "F"
+            lines.append(f"0 g BT /{fname} {size} Tf 40 {y} Td ({esc(text)}) Tj ET")
+            y -= size + 5
+        stream = "\n".join(lines).encode("latin-1", "replace")
+        content_ids.append(add(b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream"))
+    pages_id = len(objects) + len(chunks) + 1
+    page_ids = []
+    for cid in content_ids:
+        page_ids.append(add(
+            f"<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 595 842] "
+            f"/Contents {cid} 0 R /Resources << /Font << /F {font} 0 R /FB {font_b} 0 R >> >> >>"))
+    kids = " ".join(f"{p} 0 R" for p in page_ids)
+    real_pages = add(f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>")
+    catalog = add(f"<< /Type /Catalog /Pages {real_pages} 0 R >>")
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n".encode() + obj + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects)+1}\n0000000000 65535 f \n".encode()
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += (f"trailer\n<< /Size {len(objects)+1} /Root {catalog} 0 R >>\n"
+            f"startxref\n{xref}\n%%EOF").encode()
+    with open(path, "wb") as fh:
+        fh.write(out)
+    return path
+
+
 def run_app():
     import tkinter as tk
     from tkinter import ttk, messagebox, filedialog
@@ -1647,6 +1701,34 @@ def run_app():
 
     tk.Button(row, text="Show Report", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
               command=refresh_report).pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=14)
+    def print_report():
+        refresh_report()
+        frm, to = r_from.get().strip(), r_to.get().strip()
+        body = [(f"Report: {frm}  to  {to}", 12, True), ("", 10, False)]
+        for label in ["Total Sale", "Total Profit", "Total Expenses", "Net Profit",
+                      "Cash Received", "Balance Pending", "Total Bills", "Items Sold"]:
+            body.append((f"{label}:  {card_vars[label].get()}", 12, label in ("Net Profit", "Total Sale")))
+        body += [("", 10, False), ("Expenses", 13, True)]
+        for iid in exp_tree.get_children():
+            d, n, a = exp_tree.item(iid, "values")
+            body.append((f"{d}   {n}   {a} PKR", 11, False))
+        body += [("", 10, False), ("Top Selling Items", 13, True)]
+        for iid in report_tree.get_children():
+            n, q, sa, pr = report_tree.item(iid, "values")
+            body.append((f"{n}   Qty {q}   Sale {sa} PKR   Profit {pr} PKR", 11, False))
+        body += [("", 10, False), ("Software by Samar Sunny - 03052503676", 9, True)]
+        path = os.path.join(APP_DIR, f"Report-{frm}-to-{to}.pdf")
+        make_report_pdf(path, [db.get("shop_name", "My Shop")], body)
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(path)
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except Exception:
+            pass
+        messagebox.showinfo("Report PDF", f"Report saved as {os.path.basename(path)} and opened. Print it from there (A4).")
+    tk.Button(row, text="Print Report (PDF)", bg="#2e7d32", fg="white", font=("Segoe UI", 12, "bold"),
+              command=print_report).pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=14)
 
     # ---------------- Settings page ----------------
     set_page = pages["Settings"]
