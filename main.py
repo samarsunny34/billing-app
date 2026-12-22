@@ -579,6 +579,22 @@ def make_report_pdf(path, title_lines, body_lines):
     return path
 
 
+# ----- license: one activation key per computer -----
+_LIC_PARTS = ["Samar", "Sunny", "Billing", "App", "Shops", "2026", "Okara", "License"]
+def _lic_secret():
+    return "-".join(_LIC_PARTS).encode()
+def machine_code():
+    import platform, uuid
+    raw = f"{uuid.getnode()}|{platform.node()}|{platform.machine()}"
+    h = hashlib.sha256(raw.encode()).hexdigest().upper()
+    return f"{h[:4]}-{h[4:8]}-{h[8:12]}"
+def activation_key_for(code):
+    mac = hmac.new(_lic_secret(), code.strip().upper().encode(), hashlib.sha256).hexdigest().upper()
+    return f"{mac[:4]}-{mac[4:8]}-{mac[8:12]}-{mac[12:16]}"
+def license_ok(stored_key):
+    return hmac.compare_digest(str(stored_key or "").strip().upper(),
+                               activation_key_for(machine_code()))
+
 def run_app():
     import tkinter as tk
     from tkinter import ttk, messagebox, filedialog
@@ -2071,6 +2087,37 @@ def run_app():
              fg="#666666", font=("Segoe UI", 10)).pack(pady=(14, 22))
     login_pin.bind("<Return>", try_login)
 
+    # Activation page: shown until this computer's key is entered.
+    act_page = tk.Frame(root, bg=GREY_BG)
+    act_inner = tk.Frame(act_page, bg="white", bd=1, relief="solid")
+    act_inner.place(relx=0.5, rely=0.5, anchor="center", width=480)
+    tk.Label(act_inner, text="Billing App for Shops", bg="white", fg=NAVY,
+             font=("Segoe UI", 22, "bold")).pack(pady=(26, 2))
+    tk.Label(act_inner, text="This computer is not activated yet.", bg="white",
+             font=("Segoe UI", 12)).pack()
+    tk.Label(act_inner, text="Send this Machine Code to Samar Sunny (03052503676) on WhatsApp and enter the Activation Key you receive.",
+             bg="white", fg="#666666", font=("Segoe UI", 11), justify="center").pack(pady=(14, 4))
+    tk.Label(act_inner, text=machine_code(), bg="white", fg=NAVY,
+             font=("Segoe UI", 20, "bold")).pack(pady=4)
+    act_key = tk.Entry(act_inner, font=("Segoe UI", 14, "bold"), width=24, justify="center")
+    act_key.pack(ipady=6, pady=(8, 2))
+    act_msg = tk.Label(act_inner, text="", bg="white", fg=RED, font=("Segoe UI", 11, "bold"))
+    act_msg.pack(pady=4)
+    def try_activate(_=None):
+        if license_ok(act_key.get()):
+            db.set("license_key", act_key.get().strip().upper())
+            act_page.place_forget()
+            if db.pin_is_set():
+                login_page.place(relx=0, rely=0, relwidth=1, relheight=1)
+                login_page.lift(); login_pin.focus_set()
+        else:
+            act_msg.config(text="Wrong Activation Key. Check and try again.")
+    tk.Button(act_inner, text="Activate", bg=NAVY, fg="white", font=("Segoe UI", 14, "bold"),
+              command=try_activate).pack(pady=(4, 6), ipady=6, ipadx=60)
+    tk.Label(act_inner, text="Software by Samar Sunny \u00b7 03052503676", bg="white",
+             fg="#666666", font=("Segoe UI", 10)).pack(pady=(10, 22))
+    act_key.bind("<Return>", try_activate)
+
     refreshers = {"Bill": refresh_bill, "Saved Items": refresh_items, "Old Bills": refresh_old,
                   "Report": refresh_report, "Settings": refresh_settings}
     refresh_header()
@@ -2078,7 +2125,10 @@ def run_app():
     refresh_bill()
     show("Bill")
     apply_theme()
-    if db.pin_is_set():
+    if not license_ok(db.get("license_key", "")):
+        act_page.place(relx=0, rely=0, relwidth=1, relheight=1)
+        act_page.lift(); act_key.focus_set()
+    elif db.pin_is_set():
         login_page.place(relx=0, rely=0, relwidth=1, relheight=1)
         login_page.lift()
         login_pin.focus_set()
