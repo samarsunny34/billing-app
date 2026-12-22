@@ -1785,9 +1785,12 @@ def run_app():
 
     # ---------------- Theme (White / Dark) ----------------
     DARK_MAP = {"#f0f2f5": "#1b1f26", "white": "#262c36", "#ffffff": "#262c36",
-                "black": "#e8ecf1", "#666666": "#a7b0bc", "#0d47a1": "#1565c0"}
-    LIGHT_MAP = {v: k for k, v in DARK_MAP.items()}
-    LIGHT_MAP["#1565c0"] = "#0d47a1"
+                "black": "#e8ecf1", "#000000": "#e8ecf1", "#111111": "#e8ecf1",
+                "#666666": "#a7b0bc", "systemwindow": "#262c36",
+                "systemwindowtext": "#e8ecf1", "systembuttonface": "#262c36",
+                "systembuttontext": "#e8ecf1"}
+    LIGHT_MAP = {"#1b1f26": "#f0f2f5", "#262c36": "white", "#e8ecf1": "black",
+                 "#a7b0bc": "#666666"}
 
     def apply_theme():
         dark = db.get("theme", "white") == "dark"
@@ -1804,6 +1807,26 @@ def run_app():
                         w.config(**{opt: mapping[cur]})
                     except Exception:
                         pass
+            cls = w.winfo_class()
+            if cls in ("Entry", "Listbox", "Text"):
+                try:
+                    w.config(bg="#262c36" if dark else "white",
+                             fg="#e8ecf1" if dark else "black",
+                             insertbackground="#e8ecf1" if dark else "black")
+                except Exception:
+                    pass
+            if cls in ("Label", "Checkbutton", "Radiobutton"):
+                try:
+                    cur_fg = str(w.cget("fg")).lower()
+                    if cur_fg in ("black", "#000000", "#111111", "systemwindowtext",
+                                  "#e8ecf1"):
+                        w.config(fg="#e8ecf1" if dark else "black")
+                    if dark and cur_fg in ("#0d47a1",):
+                        w.config(fg="#7fb3e8")
+                    if not dark and cur_fg == "#7fb3e8":
+                        w.config(fg="#0d47a1")
+                except Exception:
+                    pass
             for child in w.winfo_children():
                 walk(child)
         walk(root)
@@ -1811,7 +1834,7 @@ def run_app():
         fg = "#e8ecf1" if dark else "#111111"
         field_bg = "#262c36" if dark else "white"
         style.configure("Treeview", background=field_bg, fieldbackground=field_bg, foreground=fg)
-        style.configure("Treeview.Heading", background="#1565c0" if dark else "#dbe4f0",
+        style.configure("Treeview.Heading", background="#0d47a1" if dark else "#dbe4f0",
                         foreground="white" if dark else "#0d47a1")
         style.configure("TCombobox", fieldbackground=field_bg, background=field_bg, foreground=fg)
         root.configure(bg=bg)
