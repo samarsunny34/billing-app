@@ -981,7 +981,7 @@ def run_app():
     client_e.bind("<<ComboboxSelected>>", auto_previous)
 
     # Auto suggestions: list opens by itself while typing, click a name.
-    def attach_suggestions(entry, get_values, on_pick):
+    def attach_suggestions(entry, get_values, on_pick, on_enter_fallback=None, after_pick=None):
         box = {"win": None, "list": None}
         def hide():
             if box["win"] is not None:
@@ -1019,6 +1019,18 @@ def run_app():
                 value = box["list"].get(sel[0])
                 entry.delete(0, "end"); entry.insert(0, value)
                 hide(); on_pick()
+        def enter_pick(_e=None):
+            if box["list"] is not None and box["list"].size() > 0:
+                value = box["list"].get(0)
+                entry.delete(0, "end"); entry.insert(0, value)
+                hide(); on_pick()
+                if after_pick:
+                    after_pick()
+                return "break"
+            if on_enter_fallback:
+                return on_enter_fallback()
+            return "break"
+        entry.bind("<Return>", enter_pick)
         entry.bind("<KeyRelease>", show, add="+")
         entry.bind("<Escape>", lambda _e: hide(), add="+")
         entry.bind("<FocusOut>", lambda _e: root.after(600, hide), add="+")
@@ -1026,10 +1038,11 @@ def run_app():
     attach_suggestions(client_e,
                        lambda: [f"{c['name']} ({c['phone']})" if c["phone"] else c["name"]
                                 for c in db.conn.execute("SELECT name, phone FROM clients ORDER BY name")],
-                       auto_previous)
+                       auto_previous, after_pick=lambda: item_e.focus_set())
     attach_suggestions(item_e,
                        lambda: [r["name"] for r in db.conn.execute("SELECT name FROM items ORDER BY name")],
-                       fill_price)
+                       fill_price, on_enter_fallback=add_item,
+                       after_pick=lambda: qty_e.focus_set())
     phone_e.bind("<FocusOut>", auto_previous)
 
     def delete_selected(_=None):
@@ -1172,7 +1185,7 @@ def run_app():
         if action in ("whatsapp", "print") and bill_items:
             save_bill(action)
         return "break"
-    for _e in (client_e, phone_e, billno_e, billdate_e,
+    for _e in (phone_e, billno_e, billdate_e,
                sum_vars["Discount"], sum_vars["Previous Balance"], sum_vars["Amount Paid"]):
         _e.bind("<Return>", enter_save)
 
