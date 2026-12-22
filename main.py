@@ -787,7 +787,7 @@ def run_app():
     row = tk.Frame(bill_page, bg=GREY_BG); row.pack(fill="x")
     f = tk.Frame(row, bg=GREY_BG)
     tk.Label(f, text="Client Name", bg=GREY_BG, font=("Segoe UI", 11, "bold")).pack()
-    client_e = ttk.Combobox(f, font=("Segoe UI", 12))
+    client_e = tk.Entry(f, font=("Segoe UI", 12))
     client_e.pack(fill="x", ipady=3)
     f.pack(side="left", expand=True, fill="x", padx=3)
     f, phone_e = field(row, "Client Phone"); f.pack(side="left", expand=True, fill="x", padx=3)
@@ -800,7 +800,7 @@ def run_app():
     row = tk.Frame(bill_page, bg=GREY_BG); row.pack(fill="x", pady=(2, 4))
     f = tk.Frame(row, bg=GREY_BG)
     tk.Label(f, text="Item Name", bg=GREY_BG, font=("Segoe UI", 11, "bold")).pack()
-    item_e = ttk.Combobox(f, font=("Segoe UI", 12))
+    item_e = tk.Entry(f, font=("Segoe UI", 12))
     item_e.pack(fill="x", ipady=3)
     f.pack(side="left", expand=True, fill="x", padx=3)
     f, qty_e = field(row, "Qty"); f.pack(side="left", expand=True, fill="x", padx=3)
@@ -848,9 +848,7 @@ def run_app():
         sum_vars["Grand Total Payable"].set(f"{money(grand)} PKR")
         sum_vars["Balance Remaining"].set(f"{money(bal)} PKR")
         names = [r["name"] for r in db.conn.execute("SELECT name FROM items ORDER BY name")]
-        item_e["values"] = names
         clients = db.conn.execute("SELECT name, phone FROM clients ORDER BY name").fetchall()
-        client_e["values"] = [f"{c['name']} ({c['phone']})" if c["phone"] else c["name"] for c in clients]
         if "refresh_save_buttons" in globals():
             pass
         try:
