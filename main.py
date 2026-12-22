@@ -1808,6 +1808,17 @@ def run_app():
                     except Exception:
                         pass
             cls = w.winfo_class()
+            if cls == "Button":
+                try:
+                    _bg = str(w.cget("bg")).lower()
+                    if _bg in ("#0d47a1", "#1565c0", "#1fa855", "#5b4cad", "#2e7d32"):
+                        w.config(fg="white", activeforeground="white")
+                    elif dark:
+                        w.config(fg="#e8ecf1", activeforeground="#e8ecf1")
+                    else:
+                        w.config(fg="black", activeforeground="black")
+                except Exception:
+                    pass
             if cls in ("Entry", "Listbox", "Text"):
                 try:
                     w.config(bg="#262c36" if dark else "white",
