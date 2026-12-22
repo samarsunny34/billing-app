@@ -1607,14 +1607,14 @@ def run_app():
     r_to.insert(0, date.today().isoformat())
     cards = tk.Frame(report_content, bg=GREY_BG); cards.pack(fill="x", pady=6)
     card_vars = {}
-    for i, label in enumerate(["Total Sale", "Total Profit", "Total Expenses", "Net Profit", "Cash Received", "Balance Pending", "Total Bills", "Items Sold", ""]):
+    for i, label in enumerate(["Total Sale", "Total Profit", "Total Expenses", "Net Profit", "Cash Received", "Balance Pending", "Total Bills", "Items Sold"]):
         f = tk.Frame(cards, bg="white", bd=1, relief="solid")
-        f.grid(row=i // 3, column=i % 3, sticky="nsew", padx=5, pady=5)
-        tk.Label(f, text=label, bg="white", fg="#666666", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=12, pady=(8, 0))
+        f.grid(row=0, column=i, sticky="nsew", padx=3, pady=3)
+        tk.Label(f, text=label, bg="white", fg="#666666", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=8, pady=(6, 0))
         v = tk.StringVar(value="0")
-        tk.Label(f, textvariable=v, bg="white", fg=NAVY, font=("Segoe UI", 15, "bold")).pack(anchor="w", padx=12, pady=(0, 6))
+        tk.Label(f, textvariable=v, bg="white", fg=NAVY, font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=8, pady=(0, 6))
         card_vars[label] = v
-    for c in range(3):
+    for c in range(8):
         cards.columnconfigure(c, weight=1)
     tk.Label(report_content, text="Top Selling Items", bg=GREY_BG, font=("Segoe UI", 14, "bold")).pack(anchor="w")
     tf_report = tk.Frame(report_content, bg=GREY_BG); tf_report.pack(fill="both", expand=True, pady=6)
