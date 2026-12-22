@@ -1598,7 +1598,7 @@ def run_app():
     settings_lock = make_lock_panel(set_page, "Settings Are Locked")
     settings_content = tk.Frame(set_page, bg=GREY_BG)
     shop_holder = tk.Frame(settings_content, bg=GREY_BG); shop_holder.pack(fill="x", padx=6)
-    cols = tk.Frame(settings_content, bg=GREY_BG); cols.pack(fill="both", expand=True, padx=6)
+    cols = tk.Frame(settings_content, bg=GREY_BG); cols.pack(fill="both", expand=True, padx=6, pady=(10, 0))
     left = tk.Frame(cols, bg="white", bd=1, relief="solid"); left.pack(side="left", fill="both", expand=True, ipadx=14, ipady=10)
     tk.Label(left, text="General Settings", bg="white", fg="#111111",
              font=("Segoe UI", 15, "bold")).pack(anchor="w", pady=(4, 8))
@@ -1694,8 +1694,8 @@ def run_app():
     tk.Label(pin_box, text="PIN Lock (Optional)", bg=GREY_BG, fg=NAVY,
              font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(2, 0))
     pin_status_lbl = tk.Label(pin_box, text="", bg=GREY_BG, fg="#666666",
-                              font=("Segoe UI", 10), wraplength=900, justify="left")
-    pin_status_lbl.pack(anchor="w")
+                              font=("Segoe UI", 10), wraplength=430, justify="left")
+    pin_status_lbl.pack(anchor="w", fill="x")
     pin_row = tk.Frame(pin_box, bg=GREY_BG); pin_row.pack(anchor="w", pady=4)
     pin_entries = {}
     for label, key in [("Current PIN", "current"), ("New PIN (4 digits)", "new"),
@@ -1707,10 +1707,10 @@ def run_app():
         e.pack(ipady=3)
         pin_entries[key] = e
     pin_msg_lbl = tk.Label(pin_box, text="", bg=GREY_BG, fg=RED,
-                           font=("Segoe UI", 10, "bold"), wraplength=900, justify="left")
+                           font=("Segoe UI", 10, "bold"), wraplength=430, justify="left")
     pin_msg_lbl.pack(anchor="w")
     recovery_lbl = tk.Label(pin_box, text="", bg="#e8f5e9", fg=GREEN,
-                            font=("Segoe UI", 12, "bold"), wraplength=900, justify="left")
+                            font=("Segoe UI", 12, "bold"), wraplength=430, justify="left")
 
     def show_recovery_code(code):
         recovery_lbl.config(
@@ -1838,6 +1838,22 @@ def run_app():
                         foreground="white" if dark else "#0d47a1")
         style.configure("TCombobox", fieldbackground=field_bg, background=field_bg, foreground=fg)
         root.configure(bg=bg)
+        for _w in (page_title, shop_title):
+            _w.config(bg=NAVY, fg="white")
+        shop_phone_lbl.config(bg=NAVY, fg="#cfd8dc")
+        header.config(bg=NAVY); sidebar.config(bg=NAVY); nav.config(bg=NAVY)
+        brand_lbl.config(bg=NAVY, fg="white"); toggle_btn.config(bg=NAVY, fg="white")
+        for _n, _b in nav_btns.items():
+            _b.config(bg="#1565c0" if _n == current_page["name"] else NAVY, fg="white")
+        try:
+            old_tree.tag_configure("due", foreground="white" if dark else "black")
+        except Exception:
+            pass
+        style.map("TCombobox", fieldbackground=[("readonly", field_bg)],
+                  background=[("readonly", field_bg)],
+                  foreground=[("readonly", fg)],
+                  selectbackground=[("readonly", field_bg)],
+                  selectforeground=[("readonly", fg)])
         show(current_page["name"])
 
     # ---------------- Login front page (optional, PIN only) ----------------
