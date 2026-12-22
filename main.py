@@ -1616,14 +1616,19 @@ def run_app():
         card_vars[label] = v
     for c in range(8):
         cards.columnconfigure(c, weight=1)
-    tk.Label(report_content, text="Top Selling Items", bg=GREY_BG, font=("Segoe UI", 14, "bold")).pack(anchor="w")
+    tk.Label(report_content, text="Top Selling Items", bg=GREY_BG, font=("Segoe UI", 11, "bold")).pack(anchor="w")
     tf_report = tk.Frame(report_content, bg=GREY_BG); tf_report.pack(fill="both", expand=True, pady=6)
     report_tree = tree(tf_report, ["Item Name", "Qty Sold", "Sale Amount", "Profit"], [520, 220, 260, 260])
-    tk.Label(report_content, text="Expenses", bg=GREY_BG, font=("Segoe UI", 14, "bold")).pack(anchor="w")
+    tk.Label(report_content, text="Expenses", bg=GREY_BG, font=("Segoe UI", 11, "bold")).pack(anchor="w")
     erow = tk.Frame(report_content, bg=GREY_BG); erow.pack(fill="x")
-    f, exp_name = field(erow, "Expense Name (write your own)"); f.pack(side="left", expand=True, fill="x", padx=3)
-    f, exp_amt = field(erow, "Amount (PKR)"); f.pack(side="left", expand=True, fill="x", padx=3)
-    f, exp_date = field(erow, "Date (YYYY-MM-DD)"); f.pack(side="left", expand=True, fill="x", padx=3)
+    def small_field(parent, label):
+        fr = tk.Frame(parent, bg=GREY_BG)
+        tk.Label(fr, text=label, bg=GREY_BG, font=("Segoe UI", 9, "bold")).pack(anchor="w")
+        e = tk.Entry(fr, font=("Segoe UI", 11)); e.pack(fill="x", ipady=2)
+        return fr, e
+    f, exp_name = small_field(erow, "Expense Name (write your own)"); f.pack(side="left", expand=True, fill="x", padx=3)
+    f, exp_amt = small_field(erow, "Amount (PKR)"); f.pack(side="left", expand=True, fill="x", padx=3)
+    f, exp_date = small_field(erow, "Date (YYYY-MM-DD)"); f.pack(side="left", expand=True, fill="x", padx=3)
     exp_date.insert(0, date.today().isoformat())
     exp_msg = tk.Label(report_content, text="", bg=GREY_BG, fg=RED, font=("Segoe UI", 10, "bold"))
     exp_msg.pack(anchor="w")
@@ -1719,6 +1724,10 @@ def run_app():
         body += [("", 10, False), ("Software by Samar Sunny - 03052503676", 9, True)]
         path = os.path.join(APP_DIR, f"Report-{frm}-to-{to}.pdf")
         make_report_pdf(path, [db.get("shop_name", "My Shop")], body)
+        txt_path = os.path.join(APP_DIR, f"Report-{frm}-to-{to}.txt")
+        with open(txt_path, "w", encoding="utf-8") as fh:
+            fh.write(db.get("shop_name", "My Shop") + "\n")
+            fh.write("\n".join(t for t, _sz, _b in body) + "\n")
         try:
             if sys.platform.startswith("win"):
                 os.startfile(path)
@@ -1726,7 +1735,7 @@ def run_app():
                 subprocess.Popen(["xdg-open", path])
         except Exception:
             pass
-        messagebox.showinfo("Report PDF", f"Report saved as {os.path.basename(path)} and opened. Print it from there (A4).")
+        messagebox.showinfo("Report PDF", f"Report saved as {os.path.basename(path)} and {os.path.basename(txt_path)}, PDF opened. Print it from there (A4).")
     tk.Button(row, text="Print Report (PDF)", bg="#2e7d32", fg="white", font=("Segoe UI", 12, "bold"),
               command=print_report).pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=14)
 
