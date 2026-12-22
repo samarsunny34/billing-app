@@ -689,8 +689,8 @@ def run_app():
         e.pack(fill="x", ipady=3)
         return f, e
 
-    def tree(parent, cols, widths):
-        rows = max(3, min(10, (root.winfo_screenheight() - 780) // 26))
+    def tree(parent, cols, widths, rows=None):
+        rows = rows or max(3, min(10, (root.winfo_screenheight() - 780) // 26))
         t = ttk.Treeview(parent, columns=cols, show="headings", height=rows)
         # Scale columns down on smaller screens so the last column and
         # buttons never get cut off (checked at 1024 and 1280 wide).
@@ -1618,7 +1618,7 @@ def run_app():
         cards.columnconfigure(c, weight=1)
     tk.Label(report_content, text="Top Selling Items", bg=GREY_BG, font=("Segoe UI", 11, "bold")).pack(anchor="w")
     tf_report = tk.Frame(report_content, bg=GREY_BG); tf_report.pack(fill="both", expand=True, pady=6)
-    report_tree = tree(tf_report, ["Item Name", "Qty Sold", "Sale Amount", "Profit"], [520, 220, 260, 260])
+    report_tree = tree(tf_report, ["Item Name", "Qty Sold", "Sale Amount", "Profit"], [520, 220, 260, 260], rows=10)
     tk.Label(report_content, text="Expenses", bg=GREY_BG, font=("Segoe UI", 11, "bold")).pack(anchor="w")
     erow = tk.Frame(report_content, bg=GREY_BG); erow.pack(fill="x")
     def small_field(parent, label):
@@ -1633,7 +1633,7 @@ def run_app():
     exp_msg = tk.Label(report_content, text="", bg=GREY_BG, fg=RED, font=("Segoe UI", 10, "bold"))
     exp_msg.pack(anchor="w")
     tf_exp = tk.Frame(report_content, bg=GREY_BG); tf_exp.pack(fill="both", expand=True, pady=4)
-    exp_tree = tree(tf_exp, ["Date", "Expense Name", "Amount (PKR)"], [220, 620, 260])
+    exp_tree = tree(tf_exp, ["Date", "Expense Name", "Amount (PKR)"], [220, 620, 260], rows=10)
     def expense_names():
         return [r[0] for r in db.conn.execute("SELECT DISTINCT name FROM expenses ORDER BY name")]
     def add_expense():
