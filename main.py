@@ -1612,7 +1612,7 @@ def run_app():
         f.grid(row=0, column=i, sticky="nsew", padx=3, pady=3)
         tk.Label(f, text=label, bg="white", fg="#666666", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=8, pady=(6, 0))
         v = tk.StringVar(value="0")
-        tk.Label(f, textvariable=v, bg="white", fg=NAVY, font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=8, pady=(0, 6))
+        tk.Label(f, textvariable=v, bg="white", fg=NAVY, font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=8, pady=(0, 6))
         card_vars[label] = v
     for c in range(8):
         cards.columnconfigure(c, weight=1)
