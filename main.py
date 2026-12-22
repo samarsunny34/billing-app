@@ -541,20 +541,20 @@ def run_app():
     style.configure("TButton", font=("Segoe UI", 11), padding=6)
     style.configure("Primary.TButton", font=("Segoe UI", 11, "bold"))
 
-    SIDEBAR = "#0b8fe8"
+    SIDEBAR = NAVY
     sidebar = tk.Frame(root, bg=SIDEBAR, width=210)
     sidebar.pack(side="left", fill="y")
     sidebar.pack_propagate(False)
     main_area = tk.Frame(root, bg=GREY_BG)
     main_area.pack(side="left", fill="both", expand=True)
-    header = tk.Frame(main_area, bg="white")
+    header = tk.Frame(main_area, bg=NAVY)
     header.pack(fill="x")
-    page_title = tk.Label(header, text="Bill", bg="white", fg="#111111",
+    page_title = tk.Label(header, text="Bill", bg=NAVY, fg="white",
                           font=("Segoe UI", 18, "bold"))
     page_title.pack(side="left", padx=18, pady=8)
-    shop_title = tk.Label(header, text="", bg="white", fg=NAVY, font=("Segoe UI", 13, "bold"))
+    shop_title = tk.Label(header, text="", bg=NAVY, fg="white", font=("Segoe UI", 13, "bold"))
     shop_title.pack(side="right", padx=(6, 18), pady=8)
-    shop_phone_lbl = tk.Label(header, text="", bg="white", fg="#666666", font=("Segoe UI", 10))
+    shop_phone_lbl = tk.Label(header, text="", bg=NAVY, fg="#cfd8dc", font=("Segoe UI", 10))
     shop_phone_lbl.pack(side="right", pady=8)
     nav = tk.Frame(sidebar, bg=SIDEBAR)
     nav.pack(fill="both", expand=True, padx=10, pady=10)
@@ -601,15 +601,15 @@ def run_app():
         pages[name].pack(fill="both", expand=True)
         page_title.config(text=name)
         for n, b in nav_btns.items():
-            b.config(bg="#0777c4" if n == name else SIDEBAR, fg="white",
-                     activebackground="#0777c4", activeforeground="white")
+            b.config(bg="#1565c0" if n == name else SIDEBAR, fg="white",
+                     activebackground="#1565c0", activeforeground="white")
         refresh_lock_ui()
         refreshers.get(name, lambda: None)()
 
     for name in ["Bill", "Saved Items", "Old Bills", "Report", "Settings"]:
         b = tk.Button(nav, text=f"{NAV_ICONS[name]}  {name}", font=("Segoe UI", 12),
                       bg=SIDEBAR, fg="white", relief="flat", bd=0, anchor="w",
-                      activebackground="#0777c4", activeforeground="white",
+                      activebackground="#1565c0", activeforeground="white",
                       command=lambda n=name: show(n))
         b.pack(fill="x", pady=3, ipady=7, padx=2)
         nav_btns[name] = b
@@ -869,12 +869,28 @@ def run_app():
         item_e.delete(0, "end"); qty_e.delete(0, "end"); price_e.delete(0, "end")
         refresh_bill(); item_e.focus_set()
 
+    def stock_ok(name, add_qty):
+        row = db.conn.execute("SELECT stock FROM items WHERE name=? COLLATE NOCASE",
+                              (name,)).fetchone()
+        if row is None:
+            return True
+        already = sum(num(i["qty"]) for i in bill_items
+                      if i["name"].lower() == name.lower())
+        if already + add_qty > num(row["stock"]):
+            scan_lbl.config(fg=RED, text=f"Only {money(row['stock'])} in stock for "
+                                         f"'{name}'. Quantity cannot be more than stock.")
+            qty_e.focus_set(); qty_e.select_range(0, "end")
+            return False
+        return True
+
     def add_item(_=None):
         name, qty, price = item_e.get().strip(), num(qty_e.get()), num(price_e.get())
 
         # 1) A scan (or typed barcode + Enter) of a saved item.
         saved = db.find_item_by_barcode(name)
         if saved is not None:
+            if not stock_ok(saved["name"], qty if qty > 0 else 1):
+                return
             line, _new = add_scanned_item(bill_items, dict(saved),
                                           qty=qty if qty > 0 else 1, page=state["page"])
             state["pending_barcode"] = ""
@@ -918,6 +934,8 @@ def run_app():
         if not name or qty <= 0:
             scan_lbl.config(fg=RED, text="Write item name and quantity first, or scan a barcode.")
             item_e.focus_set()
+            return
+        if not stock_ok(name, qty):
             return
         saved = db.conn.execute("SELECT purchase FROM items WHERE name=? COLLATE NOCASE", (name,)).fetchone()
         if saved and num(saved["purchase"]) > 0 and price < num(saved["purchase"]):
