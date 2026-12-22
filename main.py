@@ -153,6 +153,9 @@ class DB:
                 grand REAL, paid REAL, balance REAL);
             CREATE TABLE IF NOT EXISTS clients(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT COLLATE NOCASE, phone TEXT);
+            CREATE TABLE IF NOT EXISTS expenses(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, exp_date TEXT,
+                name TEXT, amount REAL);
             CREATE TABLE IF NOT EXISTS bill_items(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, bill_id INTEGER, name TEXT,
                 qty REAL, price REAL, purchase REAL DEFAULT 0, page INTEGER DEFAULT 1);
@@ -1550,7 +1553,7 @@ def run_app():
     r_to.insert(0, date.today().isoformat())
     cards = tk.Frame(report_content, bg=GREY_BG); cards.pack(fill="x", pady=6)
     card_vars = {}
-    for i, label in enumerate(["Total Sale", "Total Profit", "Cash Received", "Balance Pending", "Total Bills", "Items Sold"]):
+    for i, label in enumerate(["Total Sale", "Total Profit", "Total Expenses", "Net Profit", "Cash Received", "Balance Pending", "Total Bills", "Items Sold", ""]):
         f = tk.Frame(cards, bg="white", bd=1, relief="solid")
         f.grid(row=i // 3, column=i % 3, sticky="nsew", padx=5, pady=5)
         tk.Label(f, text=label, bg="white", fg="#666666", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=12, pady=(8, 0))
@@ -1562,6 +1565,35 @@ def run_app():
     tk.Label(report_content, text="Top Selling Items", bg=GREY_BG, font=("Segoe UI", 14, "bold")).pack(anchor="w")
     tf_report = tk.Frame(report_content, bg=GREY_BG); tf_report.pack(fill="both", expand=True, pady=6)
     report_tree = tree(tf_report, ["Item Name", "Qty Sold", "Sale Amount", "Profit"], [520, 220, 260, 260])
+    tk.Label(report_content, text="Expenses", bg=GREY_BG, font=("Segoe UI", 14, "bold")).pack(anchor="w")
+    erow = tk.Frame(report_content, bg=GREY_BG); erow.pack(fill="x")
+    f, exp_name = field(erow, "Expense Name (write your own)"); f.pack(side="left", expand=True, fill="x", padx=3)
+    f, exp_amt = field(erow, "Amount (PKR)"); f.pack(side="left", expand=True, fill="x", padx=3)
+    f, exp_date = field(erow, "Date (YYYY-MM-DD)"); f.pack(side="left", expand=True, fill="x", padx=3)
+    exp_date.insert(0, date.today().isoformat())
+    exp_msg = tk.Label(report_content, text="", bg=GREY_BG, fg=RED, font=("Segoe UI", 10, "bold"))
+    exp_msg.pack(anchor="w")
+    tf_exp = tk.Frame(report_content, bg=GREY_BG); tf_exp.pack(fill="both", expand=True, pady=4)
+    exp_tree = tree(tf_exp, ["Date", "Expense Name", "Amount (PKR)"], [220, 620, 260])
+    def expense_names():
+        return [r[0] for r in db.conn.execute("SELECT DISTINCT name FROM expenses ORDER BY name")]
+    def add_expense():
+        name, amt, dt = exp_name.get().strip(), num(exp_amt.get()), exp_date.get().strip() or date.today().isoformat()
+        if not name or amt <= 0:
+            exp_msg.config(text="Write expense name and amount first."); return
+        db.conn.execute("INSERT INTO expenses(exp_date,name,amount) VALUES(?,?,?)", (dt, name, amt))
+        db.conn.commit(); exp_msg.config(text="")
+        exp_name.delete(0, "end"); exp_amt.delete(0, "end"); refresh_report()
+    def delete_expense():
+        sel = exp_tree.selection()
+        if sel:
+            db.conn.execute("DELETE FROM expenses WHERE id=?", (sel[0],)); db.conn.commit(); refresh_report()
+    tk.Button(erow, text="Add Expense", bg=NAVY, fg="white", font=("Segoe UI", 11, "bold"),
+              command=add_expense).pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=12)
+    attach_suggestions(exp_name, expense_names, lambda v: None,
+                       after_pick=lambda: exp_amt.focus_set())
+    tk.Button(erow, text="Delete Selected", font=("Segoe UI", 11),
+              command=delete_expense).pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=10)
 
     def bill_date_iso(s):
         for fmt in ("%d %b %Y", "%Y-%m-%d", "%d/%m/%Y"):
@@ -1603,6 +1635,15 @@ def run_app():
             a[0] += i["qty"]; a[1] += i["qty"] * i["price"]; a[2] += (i["price"] - i["purchase"]) * i["qty"]
         for name, a in sorted(agg.items(), key=lambda kv: -kv[1][0])[:15]:
             report_tree.insert("", "end", values=(name, money(a[0]), money(a[1]), money(a[2])))
+        exps = [dict(r) for r in db.conn.execute("SELECT * FROM expenses ORDER BY exp_date DESC, id DESC")
+                if frm <= bill_date_iso(r["exp_date"]) <= to]
+        total_exp = sum(e["amount"] for e in exps)
+        card_vars["Total Expenses"].set(f"{money(total_exp)} PKR")
+        card_vars["Net Profit"].set(f"{money(profit - total_exp)} PKR")
+        exp_tree.delete(*exp_tree.get_children())
+        for e in exps:
+            exp_tree.insert("", "end", iid=str(e["id"]),
+                            values=(e["exp_date"], e["name"], money(e["amount"])))
 
     tk.Button(row, text="Show Report", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
               command=refresh_report).pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=14)
