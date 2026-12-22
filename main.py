@@ -1617,7 +1617,7 @@ def run_app():
     for c in range(8):
         cards.columnconfigure(c, weight=1)
     tf_report = tk.Frame(report_content, bg=GREY_BG); tf_report.pack(fill="both", expand=True, pady=6)
-    report_tree = tree(tf_report, ["Item Name", "Qty Sold", "Sale Amount", "Profit"], [520, 220, 260, 260], rows=10)
+    report_tree = tree(tf_report, ["Item Name", "Qty Sold", "Sale Amount", "Profit"], [420, 160, 200, 180], rows=10)
     erow = tk.Frame(report_content, bg=GREY_BG); erow.pack(fill="x")
     def small_field(parent, label):
         fr = tk.Frame(parent, bg=GREY_BG)
@@ -1631,7 +1631,7 @@ def run_app():
     exp_msg = tk.Label(report_content, text="", bg=GREY_BG, fg=RED, font=("Segoe UI", 10, "bold"))
     exp_msg.pack(anchor="w")
     tf_exp = tk.Frame(report_content, bg=GREY_BG); tf_exp.pack(fill="both", expand=True, pady=4)
-    exp_tree = tree(tf_exp, ["Date", "Expense Name", "Amount (PKR)"], [220, 620, 260], rows=14)
+    exp_tree = tree(tf_exp, ["Date", "Expense Name", "Amount (PKR)"], [180, 520, 220], rows=14)
     def expense_names():
         return [r[0] for r in db.conn.execute("SELECT DISTINCT name FROM expenses ORDER BY name")]
     def add_expense():
