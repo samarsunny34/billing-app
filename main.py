@@ -890,7 +890,7 @@ def run_app():
     def refresh_header():
         shop_title.config(text=db.get("shop_name", "My Shop"))
         phone = db.get("shop_phone", "")
-        shop_phone_lbl.config(text=f"Shop Phone: {phone}  ·  Saved once" if phone else "")
+        shop_phone_lbl.config(text=f"Shop Phone: {phone}" if phone and set(phone.strip()) != {"0"} else "")
 
     current_page = {"name": "Bill"}
     # PIN unlock lasts for this session only; restarting the app locks again.
@@ -922,9 +922,90 @@ def run_app():
 
     def field(parent, label, width=18):
         f = tk.Frame(parent, bg=GREY_BG)
-        tk.Label(f, text=label, bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack()
+        tk.Label(f, text=label, bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack(anchor="w")
         e = tk.Entry(f, font=("Segoe UI", 11), width=width)
         e.pack(fill="x", ipady=3)
+        return f, e
+
+
+    def fmt_dmy(iso):
+        try:
+            return datetime.strptime(str(iso).strip(), "%Y-%m-%d").strftime("%d-%m-%Y")
+        except Exception:
+            return str(iso or "")
+
+    def parse_date_iso(text, default_today=False):
+        t = str(text or "").strip()
+        if not t:
+            return date.today().isoformat() if default_today else ""
+        for fmt in ("%d-%m-%Y", "%d/%m/%Y", "%Y-%m-%d", "%d %b %Y"):
+            try:
+                return datetime.strptime(t, fmt).date().isoformat()
+            except ValueError:
+                continue
+        raise ValueError("Date must be DD-MM-YYYY, like 23-12-2026.")
+
+    def clean_phone(v):
+        v = str(v or "").strip()
+        return "" if v and set(v) == {"0"} else v
+
+    def open_calendar(entry):
+        import calendar as _cal
+        try:
+            cur = datetime.strptime(parse_date_iso(entry.get(), True), "%Y-%m-%d").date()
+        except Exception:
+            cur = date.today()
+        state = {"y": cur.year, "m": cur.month}
+        top = tk.Toplevel(root)
+        top.title("Select Date")
+        top.transient(root)
+        top.resizable(False, False)
+        # open directly under the date field, clamped to screen
+        x = entry.winfo_rootx(); y = entry.winfo_rooty() + entry.winfo_height() + 2
+        x = max(0, min(x, root.winfo_screenwidth() - 280))
+        y = max(0, min(y, root.winfo_screenheight() - 300))
+        top.geometry(f"+{x}+{y}")
+        head = tk.Frame(top); head.pack(fill="x", padx=6, pady=6)
+        title = tk.Label(head, font=("Segoe UI", 11, "bold"), fg=NAVY)
+        def draw():
+            for w in grid.winfo_children():
+                w.destroy()
+            title.config(text=f"{_cal.month_name[state['m']]} {state['y']}")
+            for i, dname in enumerate(["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]):
+                tk.Label(grid, text=dname, font=("Segoe UI", 9, "bold"), width=4).grid(row=0, column=i)
+            r = 1
+            for week in _cal.monthcalendar(state["y"], state["m"]):
+                for i, d in enumerate(week):
+                    if d:
+                        tk.Button(grid, text=str(d), width=4, relief="flat",
+                                  font=("Segoe UI", 10, "bold") if (state["y"], state["m"], d) == (cur.year, cur.month, cur.day) else ("Segoe UI", 10),
+                                  command=lambda d=d: pick(d)).grid(row=r, column=i, padx=1, pady=1)
+                r += 1
+        def pick(d):
+            entry.delete(0, "end")
+            entry.insert(0, f"{d:02d}-{state['m']:02d}-{state['y']}")
+            top.destroy(); entry.focus_set()
+        def move(delta):
+            m = state["m"] + delta
+            state["y"] += (m - 1) // 12; state["m"] = (m - 1) % 12 + 1
+            draw()
+        tk.Button(head, text="<", width=3, command=lambda: move(-1)).pack(side="left")
+        title.pack(side="left", expand=True)
+        tk.Button(head, text=">", width=3, command=lambda: move(1)).pack(side="right")
+        grid = tk.Frame(top); grid.pack(padx=6, pady=(0, 6))
+        draw()
+        top.focus_set()
+
+    def date_field(parent, label, width=13, value=None):
+        f = tk.Frame(parent, bg=GREY_BG)
+        tk.Label(f, text=label, bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        inner = tk.Frame(f, bg=GREY_BG); inner.pack(fill="x")
+        e = tk.Entry(inner, font=("Segoe UI", 11), width=width)
+        e.pack(side="left", ipady=3)
+        tk.Button(inner, text="📅", font=("Segoe UI", 10), relief="flat", bg=GREY_BG,
+                  command=lambda: open_calendar(e)).pack(side="left", padx=2)
+        if value:
+            e.insert(0, value)
         return f, e
 
     def tree(parent, cols, widths, rows=None):
@@ -1683,8 +1764,8 @@ def run_app():
     row = tk.Frame(old_page, bg=GREY_BG); row.pack(fill="x")
     f, o_search = field(row, "Search Client / Phone"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, o_billno = field(row, "Bill Number"); f.pack(side="left", expand=True, fill="x", padx=3)
-    f, o_from = field(row, "From Date (YYYY-MM-DD)"); f.pack(side="left", expand=True, fill="x", padx=3)
-    f, o_to = field(row, "To Date (YYYY-MM-DD)"); f.pack(side="left", expand=True, fill="x", padx=3)
+    f, o_from = date_field(row, "From Date"); f.pack(side="left", padx=3)
+    f, o_to = date_field(row, "To Date"); f.pack(side="left", padx=3)
     tf_old = tk.Frame(old_page, bg=GREY_BG); tf_old.pack(fill="both", expand=True, pady=8)
     old_tree = tree(tf_old, ["Bill No", "Date", "Client ID", "Client Name", "Phone", "Grand Total", "Paid", "Balance"],
                     [150, 130, 110, 240, 180, 160, 140, 140])
@@ -1694,7 +1775,10 @@ def run_app():
 
     def refresh_old():
         old_tree.delete(*old_tree.get_children())
-        frm, to = o_from.get().strip(), o_to.get().strip()
+        try:
+            frm, to = parse_date_iso(o_from.get()), parse_date_iso(o_to.get())
+        except ValueError:
+            frm = to = ""
         rows = db.search_bills(o_search.get(), o_billno.get())
         if frm or to:
             rows = [r for r in rows if (not frm or bill_date_iso(r["bill_date"]) >= frm)
@@ -1839,10 +1923,8 @@ def run_app():
     report_lock = make_lock_panel(report_page, "Report Is Locked")
     report_content = tk.Frame(report_page, bg=GREY_BG)
     row = tk.Frame(report_content, bg=GREY_BG); row.pack(fill="x")
-    f, r_from = field(row, "From Date (YYYY-MM-DD)"); f.pack(side="left", expand=True, fill="x", padx=3)
-    f, r_to = field(row, "To Date (YYYY-MM-DD)"); f.pack(side="left", expand=True, fill="x", padx=3)
-    r_from.insert(0, date.today().replace(day=1).isoformat())
-    r_to.insert(0, date.today().isoformat())
+    f, r_from = date_field(row, "From Date", value=date.today().replace(day=1).strftime("%d-%m-%Y")); f.pack(side="left", padx=3)
+    f, r_to = date_field(row, "To Date", value=date.today().strftime("%d-%m-%Y")); f.pack(side="left", padx=3)
     cards = tk.Frame(report_content, bg=GREY_BG); cards.pack(fill="x", pady=6)
     card_vars = {}
     for i, label in enumerate(["Total Sale", "Total Profit", "Total Expenses", "Net Profit", "Cash Received", "Balance Pending", "Total Bills", "Items Sold"]):
@@ -1864,8 +1946,7 @@ def run_app():
         return fr, e
     f, exp_name = small_field(erow, "Expense Name (write your own)"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, exp_amt = small_field(erow, "Amount (PKR)"); f.pack(side="left", expand=True, fill="x", padx=3)
-    f, exp_date = small_field(erow, "Date (YYYY-MM-DD)"); f.pack(side="left", expand=True, fill="x", padx=3)
-    exp_date.insert(0, date.today().isoformat())
+    f, exp_date = date_field(erow, "Date", value=date.today().strftime("%d-%m-%Y")); f.pack(side="left", padx=3)
     exp_msg = tk.Label(report_content, text="", bg=GREY_BG, fg=RED, font=("Segoe UI", 10, "bold"))
     exp_msg.pack(anchor="w")
     tf_exp = tk.Frame(report_content, bg=GREY_BG); tf_exp.pack(fill="both", expand=True, pady=4)
@@ -1873,7 +1954,11 @@ def run_app():
     def expense_names():
         return [r[0] for r in db.conn.execute("SELECT DISTINCT name FROM expenses ORDER BY name")]
     def add_expense():
-        name, amt, dt = exp_name.get().strip(), num(exp_amt.get()), exp_date.get().strip() or date.today().isoformat()
+        name, amt = exp_name.get().strip(), num(exp_amt.get())
+        try:
+            dt = parse_date_iso(exp_date.get(), True)
+        except ValueError as ex:
+            exp_msg.config(text=str(ex)); return
         if not name or amt <= 0:
             exp_msg.config(text="Write expense name and amount first."); return
         db.conn.execute("INSERT INTO expenses(exp_date,name,amount) VALUES(?,?,?)", (dt, name, amt))
@@ -1907,7 +1992,10 @@ def run_app():
             return
         report_lock.pack_forget()
         report_content.pack(fill="both", expand=True)
-        frm, to = r_from.get().strip(), r_to.get().strip()
+        try:
+            frm, to = parse_date_iso(r_from.get(), True), parse_date_iso(r_to.get(), True)
+        except ValueError:
+            frm, to = date.today().replace(day=1).isoformat(), date.today().isoformat()
         bills = [dict(r) for r in db.conn.execute("SELECT * FROM bills")
                  if frm <= bill_date_iso(r["bill_date"]) <= to]
         ids = [b["id"] for b in bills]
@@ -1944,7 +2032,10 @@ def run_app():
               command=refresh_report).pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=14)
     def print_report():
         refresh_report()
-        frm, to = r_from.get().strip(), r_to.get().strip()
+        try:
+            frm, to = parse_date_iso(r_from.get(), True), parse_date_iso(r_to.get(), True)
+        except ValueError:
+            frm, to = date.today().replace(day=1).isoformat(), date.today().isoformat()
         body = [(f"Report: {frm}  to  {to}", 12, True), ("", 10, False)]
         for label in ["Total Sale", "Total Profit", "Total Expenses", "Net Profit",
                       "Cash Received", "Balance Pending", "Total Bills", "Items Sold"]:
@@ -2083,7 +2174,7 @@ def run_app():
     for label, key in [("Current PIN", "current"), ("New PIN (4 digits)", "new"),
                        ("Confirm New PIN", "confirm")]:
         f = tk.Frame(pin_row, bg=GREY_BG); f.pack(side="left", padx=3)
-        tk.Label(f, text=label, bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack()
+        tk.Label(f, text=label, bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack(anchor="w")
         e = tk.Entry(f, font=("Segoe UI", 13, "bold"), width=9, justify="center",
                      show="•", validate="key", validatecommand=digits_only(4))
         e.pack(ipady=3)
@@ -2168,52 +2259,86 @@ def run_app():
     # ---------------- Suppliers page ----------------
     sup_page = pages["Suppliers"]
     sup_state = {"sid": None, "items": []}
+    list_rows = 4 if root.winfo_screenheight() < 900 else 6
+    # Step 1: supplier details + Save beside the fields
+    tk.Label(sup_page, text="Step 1: Supplier", bg=GREY_BG, fg=NAVY,
+             font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(0, 2))
     row = tk.Frame(sup_page, bg=GREY_BG); row.pack(fill="x")
-    f, sup_name = field(row, "Supplier Name"); f.pack(side="left", expand=True, fill="x", padx=3)
-    f, sup_phone = field(row, "Supplier Phone"); f.pack(side="left", expand=True, fill="x", padx=3)
-    f, sup_address = field(row, "Supplier Address"); f.pack(side="left", expand=True, fill="x", padx=3)
-    sup_msg = tk.Label(sup_page, text="", bg=GREY_BG, fg=RED, font=("Segoe UI", 10, "bold"), anchor="w")
-    sup_msg.pack(fill="x", padx=4)
-    mid = tk.Frame(sup_page, bg=GREY_BG); mid.pack(fill="both", expand=True, pady=2)
+    f, sup_name = field(row, "Supplier Name", 28); f.pack(side="left", padx=3)
+    f, sup_phone = field(row, "Supplier Phone", 16); f.pack(side="left", padx=3)
+    f, sup_address = field(row, "Supplier Address", 30); f.pack(side="left", padx=3)
+    sup_save_btn = tk.Button(row, text="Save Supplier", bg=NAVY, fg="white",
+                             font=("Segoe UI", 11, "bold"))
+    sup_save_btn.pack(side="left", padx=6, pady=(18, 0), ipady=4, ipadx=14)
+    srow = tk.Frame(sup_page, bg=GREY_BG); srow.pack(fill="x", pady=(4, 0))
+    f, sup_search = field(srow, "Search Supplier", 28); f.pack(side="left", padx=3)
+    sup_msg = tk.Label(srow, text="", bg=GREY_BG, fg=RED, font=("Segoe UI", 10, "bold"), anchor="w")
+    sup_msg.pack(side="left", padx=8, pady=(18, 0))
+    mid = tk.Frame(sup_page, bg=GREY_BG); mid.pack(fill="x", pady=2)
     left = tk.Frame(mid, bg=GREY_BG); left.pack(side="left", fill="both", expand=True, padx=(0, 4))
     tk.Label(left, text="Suppliers", bg=GREY_BG, font=("Segoe UI", 11, "bold")).pack(anchor="w")
-    tf_sup = tk.Frame(left, bg=GREY_BG); tf_sup.pack(fill="both", expand=True)
-    sup_tree = tree(tf_sup, ["Supplier", "Phone", "Payable (PKR)"], [220, 150, 150], rows=6)
+    tf_sup = tk.Frame(left, bg=GREY_BG); tf_sup.pack(fill="x")
+    sup_tree = tree(tf_sup, ["Supplier", "Phone", "Payable (PKR)"], [220, 140, 150], rows=list_rows)
     right = tk.Frame(mid, bg=GREY_BG); right.pack(side="left", fill="both", expand=True, padx=(4, 0))
     sup_bal_lbl = tk.Label(right, text="Select a supplier", bg=GREY_BG, fg=NAVY,
-                           font=("Segoe UI", 11, "bold"), anchor="w")
+                           font=("Segoe UI", 13, "bold"), anchor="w")
     sup_bal_lbl.pack(fill="x")
-    tf_led = tk.Frame(right, bg=GREY_BG); tf_led.pack(fill="both", expand=True)
+    tf_led = tk.Frame(right, bg=GREY_BG); tf_led.pack(fill="x")
     sup_ledger_tree = tree(tf_led, ["Date", "Detail", "Amount (PKR)", "Balance (PKR)"],
-                           [95, 190, 105, 105], rows=6)
-    row = tk.Frame(sup_page, bg=GREY_BG); row.pack(fill="x", pady=(4, 0))
-    f, sup_bill_no = field(row, "Supplier Bill No"); f.pack(side="left", expand=True, fill="x", padx=3)
-    f, sup_bill_date = field(row, "Bill Date (YYYY-MM-DD)"); f.pack(side="left", expand=True, fill="x", padx=3)
-    sup_bill_date.insert(0, date.today().isoformat())
-    f, sup_item = field(row, "Item Name"); f.pack(side="left", expand=True, fill="x", padx=3)
-    f, sup_qty = field(row, "Qty"); f.pack(side="left", expand=True, fill="x", padx=3)
-    f, sup_price = field(row, "Purchase Price (PKR)"); f.pack(side="left", expand=True, fill="x", padx=3)
+                           [95, 190, 105, 105], rows=list_rows)
+    led_btns = tk.Frame(right, bg=GREY_BG); led_btns.pack(fill="x", pady=3)
+    sup_pdf_btn = tk.Button(led_btns, text="Open Bill PDF", bg=NAVY, fg="white",
+                            font=("Segoe UI", 9, "bold"))
+    sup_pdf_btn.pack(side="left", padx=3, ipady=2, ipadx=8)
+    sup_wa_led_btn = tk.Button(led_btns, text="WhatsApp Ledger", bg="#1FA855", fg="white",
+                               font=("Segoe UI", 9, "bold"))
+    sup_wa_led_btn.pack(side="left", padx=3, ipady=2, ipadx=8)
+    # Step 2: supplier bill
+    tk.Label(sup_page, text="Step 2: Supplier Bill (stock updates on save)", bg=GREY_BG, fg=NAVY,
+             font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(3, 1))
+    row = tk.Frame(sup_page, bg=GREY_BG); row.pack(fill="x")
+    f, sup_bill_no = field(row, "Supplier Bill No", 14); f.pack(side="left", padx=3)
+    f, sup_bill_date = date_field(row, "Bill Date", value=date.today().strftime("%d-%m-%Y")); f.pack(side="left", padx=3)
+    f, sup_item = field(row, "Item Name", 26); f.pack(side="left", padx=3)
+    f, sup_qty = field(row, "Qty", 9); f.pack(side="left", padx=3)
+    f, sup_price = field(row, "Purchase Price (PKR)", 15); f.pack(side="left", padx=3)
     f = tk.Frame(row, bg=GREY_BG)
-    tk.Label(f, text="Unit", bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack()
+    tk.Label(f, text="Unit", bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack(anchor="w")
     sup_unit = ttk.Combobox(f, values=["Pcs", "Kg", "Gram", "Mann", "Litre", "Dozen"],
-                            state="readonly", font=("Segoe UI", 11))
-    sup_unit.set("Pcs"); sup_unit.pack(fill="x", ipady=3)
-    f.pack(side="left", expand=True, fill="x", padx=3)
-    tf_sitems = tk.Frame(sup_page, bg=GREY_BG); tf_sitems.pack(fill="both", expand=True, pady=4)
+                            state="readonly", font=("Segoe UI", 11), width=9)
+    sup_unit.set("Pcs"); sup_unit.pack(ipady=3)
+    f.pack(side="left", padx=3)
+    sup_add_btn = tk.Button(row, text="+ Add Item", bg=NAVY, fg="white",
+                            font=("Segoe UI", 11, "bold"))
+    sup_add_btn.pack(side="left", padx=6, pady=(18, 0), ipady=4, ipadx=12)
+    tf_sitems = tk.Frame(sup_page, bg=GREY_BG); tf_sitems.pack(fill="x", pady=4)
     sup_items_tree = tree(tf_sitems, ["Item Name", "Qty", "Unit", "Purchase Price (PKR)", "Total (PKR)"],
-                          [420, 120, 100, 190, 170], rows=4)
-    sup_total_lbl = tk.Label(sup_page, text="Bill Total: 0 PKR", bg=GREY_BG, fg=NAVY,
-                             font=("Segoe UI", 12, "bold"), anchor="e")
-    sup_total_lbl.pack(fill="x", padx=4)
+                          [420, 120, 100, 190, 170], rows=2)
+    bill_btns = tk.Frame(sup_page, bg=GREY_BG); bill_btns.pack(fill="x")
+    sup_total_lbl = tk.Label(bill_btns, text="Bill Total: 0 PKR", bg=GREY_BG, fg=NAVY,
+                             font=("Segoe UI", 12, "bold"), anchor="w")
+    sup_total_lbl.pack(side="left", padx=4)
+    sup_save_bill_btn = tk.Button(bill_btns, text="Save Supplier Bill", bg=NAVY, fg="white",
+                                  font=("Segoe UI", 11, "bold"))
+    sup_save_bill_btn.pack(side="left", padx=3, ipady=4, ipadx=12)
+    sup_save_wa_btn = tk.Button(bill_btns, text="Save Bill + WhatsApp", bg="#1FA855", fg="white",
+                                font=("Segoe UI", 11, "bold"))
+    sup_save_wa_btn.pack(side="left", padx=3, ipady=4, ipadx=12)
+    # Step 3: payment, any time, any amount
+    tk.Label(sup_page, text="Step 3: Payment (any time, any amount)", bg=GREY_BG, fg=NAVY,
+             font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(3, 1))
     pay_row = tk.Frame(sup_page, bg=GREY_BG); pay_row.pack(fill="x")
-    f, sup_pay_amt = field(pay_row, "Payment Amount (PKR)"); f.pack(side="left", expand=True, fill="x", padx=3)
-    f, sup_pay_date = field(pay_row, "Payment Date (YYYY-MM-DD)"); f.pack(side="left", expand=True, fill="x", padx=3)
-    sup_pay_date.insert(0, date.today().isoformat())
+    f, sup_pay_amt = field(pay_row, "Payment Amount (PKR)", 17); f.pack(side="left", padx=3)
+    f, sup_pay_date = date_field(pay_row, "Payment Date", value=date.today().strftime("%d-%m-%Y")); f.pack(side="left", padx=3)
     f = tk.Frame(pay_row, bg=GREY_BG)
-    tk.Label(f, text="Method", bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack()
-    sup_pay_method = ttk.Combobox(f, values=["Cash", "Bank"], state="readonly", font=("Segoe UI", 11))
-    sup_pay_method.set("Cash"); sup_pay_method.pack(fill="x", ipady=3)
-    f.pack(side="left", expand=True, fill="x", padx=3)
+    tk.Label(f, text="Method", bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack(anchor="w")
+    sup_pay_method = ttk.Combobox(f, values=["Cash", "Bank"], state="readonly",
+                                  font=("Segoe UI", 11), width=11)
+    sup_pay_method.set("Cash"); sup_pay_method.pack(ipady=3)
+    f.pack(side="left", padx=3)
+    sup_pay_btn = tk.Button(pay_row, text="Add Payment", bg=GREEN, fg="white",
+                            font=("Segoe UI", 11, "bold"))
+    sup_pay_btn.pack(side="left", padx=6, pady=(18, 0), ipady=4, ipadx=14)
 
     def sup_selected_id():
         sel = sup_tree.selection()
@@ -2222,10 +2347,13 @@ def run_app():
     def refresh_suppliers():
         keep = sup_state["sid"]
         sup_tree.delete(*sup_tree.get_children())
+        q = sup_search.get().strip().lower()
         for sup in db.suppliers():
+            if q and q not in sup["name"].lower() and q not in clean_phone(sup["phone"]):
+                continue
             bal = db.supplier_balance(sup["id"])
             sup_tree.insert("", "end", iid=str(sup["id"]),
-                            values=(sup["name"], sup["phone"] or "", money(bal)))
+                            values=(sup["name"], clean_phone(sup["phone"]), money(bal)))
         if keep and db.supplier(keep):
             sup_tree.selection_set(str(keep))
         elif db.suppliers():
@@ -2246,14 +2374,14 @@ def run_app():
                            fg=RED if bal > 0 else NAVY)
         for r in db.supplier_ledger(sid):
             sup_ledger_tree.insert("", "end", iid=f"{r['kind']}-{r['id']}",
-                                   values=(r["date"], r["detail"], money(r["amount"]),
+                                   values=(fmt_dmy(r["date"]), r["detail"], money(r["amount"]),
                                            money(r["balance"])))
 
     def sup_pick(_=None):
         sid = sup_selected_id()
         if sid and db.supplier(sid):
             sup = db.supplier(sid)
-            for e, v in ((sup_name, sup["name"]), (sup_phone, sup["phone"] or ""),
+            for e, v in ((sup_name, sup["name"]), (sup_phone, clean_phone(sup["phone"])),
                          (sup_address, sup["address"] or "")):
                 e.delete(0, "end"); e.insert(0, v)
         refresh_sup_ledger()
@@ -2263,9 +2391,9 @@ def run_app():
         try:
             sid = sup_selected_id()
             if sid and db.supplier(sid) and sup_name.get().strip().lower() == db.supplier(sid)["name"].lower():
-                db.update_supplier(sid, sup_name.get(), sup_phone.get(), sup_address.get())
+                db.update_supplier(sid, sup_name.get(), clean_phone(sup_phone.get()), sup_address.get())
             else:
-                sid = db.add_supplier(sup_name.get(), sup_phone.get(), sup_address.get())
+                sid = db.add_supplier(sup_name.get(), clean_phone(sup_phone.get()), sup_address.get())
             sup_state["sid"] = sid
             sup_msg.config(fg=GREEN, text="Supplier saved.")
             refresh_suppliers()
@@ -2312,7 +2440,10 @@ def run_app():
         if not sid:
             sup_msg.config(fg=RED, text="Select or save a supplier first."); return
         bill_no = sup_bill_no.get().strip() or f"SUP-{int(time.time())}"
-        bill_date = sup_bill_date.get().strip() or date.today().isoformat()
+        try:
+            bill_date = parse_date_iso(sup_bill_date.get(), True)
+        except ValueError as ex:
+            sup_msg.config(fg=RED, text=str(ex)); return
         try:
             res = db.save_supplier_bill(sid, bill_no, bill_date, sup_state["items"])
         except ValueError as ex:
@@ -2342,7 +2473,7 @@ def run_app():
         if not sid:
             sup_msg.config(fg=RED, text="Select a supplier first."); return
         try:
-            db.add_supplier_payment(sid, sup_pay_date.get().strip() or date.today().isoformat(),
+            db.add_supplier_payment(sid, parse_date_iso(sup_pay_date.get(), True),
                                     num(sup_pay_amt.get()), sup_pay_method.get())
         except ValueError as ex:
             sup_msg.config(fg=RED, text=str(ex)); return
@@ -2371,7 +2502,7 @@ def run_app():
         lines = [f"Hello {sup['name']},", f"*{db.get('shop_name', 'My Shop')}* - Supplier Ledger",
                  "----------------"]
         for r in db.supplier_ledger(sid):
-            lines.append(f"{r['date']}  {r['detail']}  {money(r['amount'])} PKR  Balance {money(r['balance'])} PKR")
+            lines.append(f"{fmt_dmy(r['date'])}  {r['detail']}  {money(r['amount'])} PKR  Balance {money(r['balance'])} PKR")
         lines += ["----------------", f"*Total Payable: {money(db.supplier_balance(sid))} PKR*", "Thank you."]
         digits = "".join(ch for ch in str(sup["phone"] or "") if ch.isdigit())
         if digits.startswith("0"):
@@ -2381,21 +2512,14 @@ def run_app():
             return
         webbrowser.open(f"https://wa.me/{digits}?text={urllib.parse.quote(chr(10).join(lines))}")
 
-    btns = tk.Frame(sup_page, bg=GREY_BG); btns.pack(fill="x", pady=4)
-    tk.Button(btns, text="Save Supplier", bg=NAVY, fg="white", font=("Segoe UI", 10, "bold"),
-              command=save_supplier).pack(side="left", padx=3, ipady=3, ipadx=6)
-    tk.Button(btns, text="+ Add Item", bg=NAVY, fg="white", font=("Segoe UI", 10, "bold"),
-              command=sup_add_item).pack(side="left", padx=3, ipady=3, ipadx=6)
-    tk.Button(btns, text="Save Supplier Bill", bg=NAVY, fg="white", font=("Segoe UI", 10, "bold"),
-              command=lambda: save_supplier_bill_ui()).pack(side="left", padx=3, ipady=3, ipadx=6)
-    tk.Button(btns, text="Save Bill + WhatsApp", bg="#1FA855", fg="white", font=("Segoe UI", 10, "bold"),
-              command=lambda: save_supplier_bill_ui("whatsapp")).pack(side="left", padx=3, ipady=3, ipadx=6)
-    tk.Button(btns, text="Add Payment", bg=GREEN, fg="white", font=("Segoe UI", 10, "bold"),
-              command=add_supplier_payment_ui).pack(side="left", padx=3, ipady=3, ipadx=6)
-    tk.Button(btns, text="Open Bill PDF", bg=NAVY, fg="white", font=("Segoe UI", 10, "bold"),
-              command=open_supplier_pdf).pack(side="left", padx=3, ipady=3, ipadx=6)
-    tk.Button(btns, text="WhatsApp Ledger", bg="#1FA855", fg="white", font=("Segoe UI", 10, "bold"),
-              command=whatsapp_supplier_ledger).pack(side="left", padx=3, ipady=3, ipadx=6)
+    sup_save_btn.config(command=save_supplier)
+    sup_add_btn.config(command=sup_add_item)
+    sup_save_bill_btn.config(command=lambda: save_supplier_bill_ui())
+    sup_save_wa_btn.config(command=lambda: save_supplier_bill_ui("whatsapp"))
+    sup_pay_btn.config(command=add_supplier_payment_ui)
+    sup_pdf_btn.config(command=open_supplier_pdf)
+    sup_wa_led_btn.config(command=whatsapp_supplier_ledger)
+    sup_search.bind("<KeyRelease>", lambda _e: refresh_suppliers())
 
 
     # ---------------- Theme (White / Dark) ----------------
