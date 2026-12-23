@@ -252,3 +252,30 @@ def test_subscription_keys():
         assert info["expiry"] == date.today() + timedelta(days=days)
     assert parse_license_key(activation_key_for(code))["plan"] == "L"
     assert parse_license_key("Y-20271223-XXXX-XXXX-XXXX") is None
+
+def test_supplier_bill_stock_and_balance():
+    from main import make_supplier_pdf, supplier_bill_text
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        db.add_item("Sugar 1kg",10,100,120)
+        sid=db.add_supplier("Ahmed Traders","03001234567","Okara")
+        res=db.save_supplier_bill(sid,"S-1","2026-12-23",[
+            {"name":"Sugar 1kg","qty":50,"purchase":110,"unit":"Pcs"},
+            {"name":"New Soap","qty":20,"purchase":40,"unit":"Pcs"}])
+        assert res["total"]==6300 and db.supplier_balance(sid)==6300
+        sugar=db.search_items("Sugar")[0]
+        assert sugar["stock"]==60 and sugar["purchase"]==110 and sugar["sale"]==120
+        soap=db.search_items("New Soap")[0]
+        assert soap["stock"]==20 and soap["purchase"]==40
+        # payment any time, any amount: partial, before and after bill date
+        db.add_supplier_payment(sid,"2026-12-20",1000,"Cash")
+        db.add_supplier_payment(sid,"2027-02-01",500,"Bank")
+        assert db.supplier_balance(sid)==4800
+        ledger=db.supplier_ledger(sid)
+        assert ledger[-1]["balance"]==4800
+        pdf=os.path.join(d,"sup.pdf")
+        make_supplier_pdf(pdf,"My Shop",db.supplier(sid),"S-1","2026-12-23",res["items"],0,res["total"])
+        assert os.path.getsize(pdf)>200
+        txt=supplier_bill_text("My Shop",db.supplier(sid),"S-1","2026-12-23",res["items"],0,res["total"])
+        assert "Total Payable: 6,300 PKR" in txt and "Sugar 1kg" in txt
+        db.conn.close()
