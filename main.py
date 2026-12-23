@@ -6,15 +6,20 @@ Pages: Bill, Saved Items, Old Bills, Suppliers, Report, Settings.
 """
 import hashlib
 import hmac
+import json
 import os
+import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import sys
+import threading
 import time
 import urllib.parse
 import webbrowser
 from datetime import date, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0])) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(APP_DIR, "billing_data.db")
@@ -23,6 +28,32 @@ NAVY = "#0d47a1"
 GREY_BG = "#f0f2f5"
 RED = "#c62828"
 GREEN = "#2e7d32"
+
+# Phone sync (Android companion): fixed protocol, see Phone Orders page.
+SYNC_PORT = 8765
+MAX_PHONE_DEVICES = 10  # ACTIVE mobiles at one time, not lifetime total
+STALE_DEVICE_DAYS = 30
+_PHONE_LOCK = threading.RLock()  # serialises register/sync/billing across threads
+
+
+def device_is_stale(last_sync, today=None):
+    """Active mobile not synced for 30+ days: suggest disabling it.
+    Disabling frees one of the 10 active slots; order history stays."""
+    try:
+        seen = datetime.fromisoformat(str(last_sync or "")).date()
+    except ValueError:
+        return False
+    return ((today or date.today()) - seen).days >= STALE_DEVICE_DAYS
+
+
+class SyncError(Exception):
+    """Phone-sync failure carrying the HTTP status to return."""
+
+    def __init__(self, status, message, payload=None):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.payload = payload or {}
 
 SAMPLE_ITEMS = [
     ("Sugar 1kg", 12500, 100, 120), ("Tea Leaves 250g", 340, 380, 450),
@@ -153,8 +184,12 @@ def latest_pending(bills):
 
 class DB:
     def __init__(self, path=DB_PATH):
-        self.conn = sqlite3.connect(path)
+        self.path = path
+        # Each sync-server request opens its own DB instance/connection in
+        # its own thread; busy_timeout lets GUI + server share one file.
+        self.conn = sqlite3.connect(path, timeout=15)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA busy_timeout=10000")
         self.init()
 
     def init(self):
@@ -192,12 +227,31 @@ class DB:
             CREATE TABLE IF NOT EXISTS supplier_payments(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, supplier_id INTEGER,
                 pay_date TEXT, amount REAL, method TEXT DEFAULT 'Cash');
+            CREATE TABLE IF NOT EXISTS phone_devices(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, device_uuid TEXT UNIQUE,
+                code TEXT UNIQUE, name TEXT, active INTEGER DEFAULT 0,
+                status TEXT DEFAULT 'pending',
+                created_at TEXT, last_sync TEXT);
+            CREATE TABLE IF NOT EXISTS phone_orders(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, uuid TEXT UNIQUE,
+                order_no TEXT UNIQUE, kind TEXT, device_code TEXT,
+                client_id INTEGER, client_name TEXT, client_phone TEXT,
+                order_date TEXT, created_at TEXT, synced_at TEXT,
+                status TEXT, reason TEXT DEFAULT '',
+                original_bill_no TEXT DEFAULT '', total REAL DEFAULT 0,
+                bill_id INTEGER, printed INTEGER DEFAULT 0,
+                reject_reason TEXT DEFAULT '');
+            CREATE TABLE IF NOT EXISTS phone_order_items(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, phone_order_id INTEGER,
+                item_id INTEGER, name TEXT, qty REAL, unit TEXT DEFAULT 'Pcs',
+                price REAL);
             """
         )
         defaults = {
             "shop_name": "My Shop", "shop_phone": "", "shop_address": "",
             "show_purchase": "0", "reduce_stock": "1", "save_whatsapp_btn": "1", "save_print_btn": "1", "theme": "white", "enter_action": "whatsapp",
-            "low_stock": "20", "next_bill": "1",
+            "low_stock": "20", "next_bill": "1", "next_return": "1",
+            "pairing_code": "",
             # Optional PIN: empty = no PIN (default). Only salted hashes
             # are ever stored, never the PIN or recovery code itself.
             "pin_salt": "", "pin_hash": "",
@@ -222,6 +276,13 @@ class DB:
         cols = [r[1] for r in c.execute("PRAGMA table_info(bills)")]
         if "client_id" not in cols:
             c.execute("ALTER TABLE bills ADD COLUMN client_id INTEGER")
+        if "order_ref" not in cols:  # phone order/return number on the bill
+            c.execute("ALTER TABLE bills ADD COLUMN order_ref TEXT DEFAULT ''")
+        dev_cols = [r[1] for r in c.execute("PRAGMA table_info(phone_devices)")]
+        if "status" not in dev_cols:  # pending / active / disabled
+            c.execute("ALTER TABLE phone_devices ADD COLUMN status TEXT DEFAULT 'pending'")
+            c.execute("UPDATE phone_devices SET status="
+                      "CASE WHEN active=1 THEN 'active' ELSE 'disabled' END")
         for r in c.execute("SELECT id,client,phone FROM bills WHERE client_id IS NULL").fetchall():
             cid = self.find_or_create_client(r["client"] or "", r["phone"] or "", commit=False)
             c.execute("UPDATE bills SET client_id=? WHERE id=?", (cid, r["id"]))
@@ -435,13 +496,19 @@ class DB:
             (row["id"],)).fetchone()
         return float(bill["balance"]) if bill else 0.0
 
-    def save_bill(self, bill_no, bill_date, client, phone, items, discount, previous, paid):
+    def save_bill(self, bill_no, bill_date, client, phone, items, discount, previous, paid,
+                  order_ref="", client_id=None):
         subtotal, grand, balance = compute_totals(items, discount, previous, paid)
-        client_id = self.find_or_create_client(client, phone, commit=False)
+        if client_id and self.conn.execute(
+                "SELECT id FROM clients WHERE id=?", (client_id,)).fetchone():
+            client_id = int(client_id)
+        else:
+            client_id = self.find_or_create_client(client, phone, commit=False)
         cur = self.conn.execute(
-            "INSERT INTO bills(bill_no,bill_date,client,phone,subtotal,discount,previous,grand,paid,balance,client_id)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (bill_no, bill_date, client, phone, subtotal, discount, previous, grand, paid, balance, client_id),
+            "INSERT INTO bills(bill_no,bill_date,client,phone,subtotal,discount,previous,grand,paid,balance,client_id,order_ref)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (bill_no, bill_date, client, phone, subtotal, discount, previous, grand, paid, balance, client_id,
+             str(order_ref or "")),
         )
         bill_id = cur.lastrowid
         for i in items:
@@ -455,8 +522,477 @@ class DB:
                     (num(i["qty"]), i["name"]),
                 )
         self.conn.commit()
-        self.set("next_bill", int(self.get("next_bill", "1")) + 1)
+        # Only the normal BILL- series advances its counter; RET- return
+        # bills have their own next_return counter.
+        if str(bill_no).startswith("BILL-"):
+            self.set("next_bill", int(self.get("next_bill", "1")) + 1)
         return bill_id
+
+    def previous_balance_for_client(self, client_id):
+        if not client_id:
+            return 0.0
+        bill = self.conn.execute(
+            "SELECT balance FROM bills WHERE client_id=? ORDER BY id DESC LIMIT 1",
+            (client_id,)).fetchone()
+        return float(bill["balance"]) if bill else 0.0
+
+    def bill_with_items(self, bill_id):
+        row = self.conn.execute("SELECT * FROM bills WHERE id=?", (bill_id,)).fetchone()
+        if not row:
+            return None, []
+        items = [dict(r) for r in self.conn.execute(
+            "SELECT name,qty,price,purchase,page,unit FROM bill_items"
+            " WHERE bill_id=? ORDER BY id", (bill_id,))]
+        return dict(row), items
+
+    # ----- phone sync (Android companion) -----
+    def pairing_code(self):
+        code = str(self.get("pairing_code", "") or "").strip()
+        if not (len(code) == 6 and code.isdigit()):
+            code = f"{secrets.randbelow(900000) + 100000:06d}"
+            self.set("pairing_code", code)
+        return code
+
+    def regenerate_pairing_code(self):
+        code = f"{secrets.randbelow(900000) + 100000:06d}"
+        self.set("pairing_code", code)
+        return code
+
+    def phone_devices(self):
+        return self.conn.execute(
+            "SELECT * FROM phone_devices ORDER BY id").fetchall()
+
+    def _device_by_uuid(self, device_uuid):
+        if not str(device_uuid or "").strip():
+            return None
+        return self.conn.execute(
+            "SELECT * FROM phone_devices WHERE device_uuid=?",
+            (str(device_uuid).strip(),)).fetchone()
+
+    def _require_active_device(self, device_uuid):
+        dev = self._device_by_uuid(device_uuid)
+        if dev is not None and dev["status"] == "pending":
+            raise SyncError(403, "Waiting for owner approval on PC",
+                            {"pending_approval": True})
+        if dev is None or dev["status"] != "active" or not dev["active"]:
+            raise SyncError(403, "Mobile is not registered or is disabled")
+        return dev
+
+    def _pending_response(self):
+        return {"pending_approval": True, "status": "pending_approval",
+                "device_code": None,
+                "message": "Waiting for owner approval on PC",
+                "shop_name": self.get("shop_name", "My Shop")}
+
+    def register_device(self, pairing_code, mobile_name, device_uuid):
+        """Correct pairing code alone never connects a phone: a new (or
+        reinstalled) phone stays 'pending' with NO device code until the
+        owner approves it on the PC Phone Orders page. The phone polls by
+        re-registering with the same device_uuid; after approval that
+        returns its M-code. An already-approved phone re-registering
+        returns its existing code straight away."""
+        with _PHONE_LOCK:
+            device_uuid = str(device_uuid or "").strip()
+            if not device_uuid:
+                raise SyncError(400, "Missing device_uuid")
+            if not hmac.compare_digest(str(pairing_code or "").strip(),
+                                       self.pairing_code()):
+                raise SyncError(403, "Wrong pairing code")
+            now = datetime.now().isoformat(timespec="seconds")
+            name = str(mobile_name or "").strip() or "Mobile"
+            dev = self._device_by_uuid(device_uuid)
+            if dev is not None:
+                if dev["status"] == "disabled":
+                    raise SyncError(403, "This mobile is disabled")
+                self.conn.execute(
+                    "UPDATE phone_devices SET name=?, last_sync=? WHERE id=?",
+                    (name, now, dev["id"]))
+                self.conn.commit()
+                if dev["status"] == "pending":
+                    return self._pending_response()
+                return {"device_code": dev["code"], "status": "active",
+                        "pending_approval": False,
+                        "shop_name": self.get("shop_name", "My Shop")}
+            self.conn.execute(
+                "INSERT INTO phone_devices(device_uuid,code,name,active,status,"
+                "created_at,last_sync) VALUES(?,NULL,?,0,'pending',?,?)",
+                (device_uuid, name, now, now))
+            self.conn.commit()
+            return self._pending_response()
+
+    def approve_phone_device(self, device_id, restore_code=None):
+        """Owner approval on PC. Default: next new M-code (never reused).
+        With restore_code, the owner manually gives an old DISABLED
+        device's code to this new registration (same phone after
+        uninstall/reinstall; Flet has no stable Android ID, so this is
+        an owner-verified choice, never automatic). Old orders/history
+        keep that device_code either way. Max 10 ACTIVE enforced here."""
+        with _PHONE_LOCK:
+            dev = self.conn.execute("SELECT * FROM phone_devices WHERE id=?",
+                                    (device_id,)).fetchone()
+            if not dev:
+                raise ValueError("Select a mobile first.")
+            if dev["status"] == "active" and not restore_code:
+                return dev["code"]
+            if dev["status"] != "pending":
+                raise ValueError("This mobile is disabled and cannot be approved.")
+            active = self.conn.execute(
+                "SELECT COUNT(*) c FROM phone_devices WHERE status='active'"
+            ).fetchone()["c"]
+            if active >= MAX_PHONE_DEVICES:
+                raise ValueError(
+                    "10 mobiles are already active. "
+                    "Disable an old one first, then approve this one. "
+                    "Disabling frees a slot; its order history stays.")
+            restore_from_id = None
+            if restore_code:
+                code = str(restore_code).strip().upper()
+                old = self.conn.execute(
+                    "SELECT * FROM phone_devices WHERE code=?", (code,)).fetchone()
+                if not old:
+                    raise ValueError(f"Mobile code {code} does not exist.")
+                if old["status"] == "active":
+                    raise ValueError(
+                        f"{code} is still active on another phone. "
+                        "Disable that mobile first, then restore its code.")
+                # Free the code from the old (disabled) row, then give it
+                # to the new registration. Past orders keep device_code.
+                restore_from_id = old["id"]
+            else:
+                nums = [int(r["code"][1:]) for r in self.phone_devices()
+                        if re.fullmatch(r"M\d+", str(r["code"] or ""))]
+                code = f"M{(max(nums) + 1) if nums else 1}"  # never reused
+            try:
+                if restore_code:
+                    self.conn.execute(
+                        "UPDATE phone_devices SET code=NULL WHERE id=?",
+                        (restore_from_id,))
+                self.conn.execute(
+                    "UPDATE phone_devices SET code=?, active=1, status='active',"
+                    " last_sync=? WHERE id=?",
+                    (code, datetime.now().isoformat(timespec="seconds"), device_id))
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+            return code
+
+    def reject_phone_device(self, device_id):
+        """Reject a pending registration: that device_uuid stays blocked."""
+        dev = self.conn.execute("SELECT * FROM phone_devices WHERE id=?",
+                                (device_id,)).fetchone()
+        if not dev or dev["status"] != "pending":
+            raise ValueError("Select a pending mobile first.")
+        self.conn.execute(
+            "UPDATE phone_devices SET active=0, status='disabled' WHERE id=?",
+            (device_id,))
+        self.conn.commit()
+
+    def disable_phone_device(self, device_id):
+        self.conn.execute(
+            "UPDATE phone_devices SET active=0, status='disabled' WHERE id=?",
+            (device_id,))
+        self.conn.commit()
+
+    def catalog(self):
+        clients = [{"id": r["id"], "name": r["name"] or "",
+                    "phone": r["phone"] or ""}
+                   for r in self.conn.execute(
+                       "SELECT id,name,phone FROM clients ORDER BY name")]
+        # Purchase price is NEVER sent to a phone.
+        items = [{"id": r["id"], "name": r["name"], "sale": float(r["sale"] or 0),
+                  "unit": r["unit"] or "Pcs", "barcode": r["barcode"] or "",
+                  "stock": float(r["stock"] or 0)}
+                 for r in self.conn.execute(
+                     "SELECT id,name,sale,unit,barcode,stock FROM items ORDER BY name")]
+        return {"clients": clients, "items": items,
+                "server_time": datetime.now().isoformat(timespec="seconds")}
+
+    def catalog_for_device(self, device_uuid):
+        with _PHONE_LOCK:
+            dev = self._require_active_device(device_uuid)
+            self.conn.execute(
+                "UPDATE phone_devices SET last_sync=? WHERE id=?",
+                (datetime.now().isoformat(timespec="seconds"), dev["id"]))
+            self.conn.commit()
+            return self.catalog()
+
+    def _sync_one_order(self, dev, order):
+        """Returns None when confirmed, else an error string."""
+        if not isinstance(order, dict):
+            return "Order is not valid"
+        uuid = str(order.get("uuid") or "").strip()
+        if not uuid:
+            return "Missing order uuid"
+        existing = self.conn.execute(
+            "SELECT id FROM phone_orders WHERE uuid=?", (uuid,)).fetchone()
+        if existing:  # idempotent re-sync: confirmed again, never duplicated
+            return None
+        kind = str(order.get("kind") or "order").strip()
+        order_no = str(order.get("order_no") or "").strip()
+        pattern = (r"\d{2}-\d{2}-R-(M\d+)-\d+" if kind == "return"
+                   else r"\d{2}-\d{2}-(M\d+)-\d+")
+        m = re.fullmatch(pattern, order_no)
+        if kind not in ("order", "return") or not m or m.group(1) != dev["code"]:
+            return "Order number does not match this mobile"
+        client_name = str(order.get("client_name") or "").strip()
+        if not client_name:
+            return "Client name is missing"
+        items = order.get("items")
+        if not isinstance(items, list) or not items:
+            return "Order has no items"
+        clean = []
+        for i in items:
+            if not isinstance(i, dict):
+                return "Order item is not valid"
+            name = str(i.get("name") or "").strip()
+            qty, price = num(i.get("qty")), num(i.get("price"), -1)
+            if not name or qty <= 0 or price < 0:
+                return "Every item needs a name, quantity above 0 and price 0 or more"
+            item_id = i.get("item_id")
+            try:
+                item_id = int(item_id) if item_id is not None else None
+            except (TypeError, ValueError):
+                item_id = None
+            if item_id is not None and not self.conn.execute(
+                    "SELECT id FROM items WHERE id=?", (item_id,)).fetchone():
+                item_id = None
+            clean.append({"item_id": item_id, "name": name, "qty": qty,
+                          "unit": str(i.get("unit") or "Pcs"), "price": price})
+        order_date = str(order.get("date") or "").strip()
+        if parse_date(order_date) is None:
+            order_date = date.today().isoformat()
+        else:
+            order_date = parse_date(order_date).isoformat()
+        client_id = order.get("client_id")
+        try:
+            client_id = int(client_id) if client_id is not None else None
+        except (TypeError, ValueError):
+            client_id = None
+        client_phone = str(order.get("client_phone") or "").strip()
+        if client_id is None or not self.conn.execute(
+                "SELECT id FROM clients WHERE id=?", (client_id,)).fetchone():
+            client_id = self.find_or_create_client(client_name, client_phone,
+                                                   commit=False)
+        total = sum(i["qty"] * i["price"] for i in clean)
+        try:
+            cur = self.conn.execute(
+                "INSERT INTO phone_orders(uuid,order_no,kind,device_code,client_id,"
+                "client_name,client_phone,order_date,created_at,synced_at,status,"
+                "reason,original_bill_no,total) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (uuid, order_no, kind, dev["code"], client_id, client_name,
+                 client_phone, order_date,
+                 str(order.get("created_at") or ""),
+                 datetime.now().isoformat(timespec="seconds"),
+                 "return_pending" if kind == "return" else "synced",
+                 str(order.get("reason") or ""),
+                 str(order.get("original_bill_no") or ""), total))
+            oid = cur.lastrowid
+            for i in clean:
+                self.conn.execute(
+                    "INSERT INTO phone_order_items(phone_order_id,item_id,name,qty,unit,price)"
+                    " VALUES(?,?,?,?,?,?)",
+                    (oid, i["item_id"], i["name"], i["qty"], i["unit"], i["price"]))
+            self.conn.commit()
+        except sqlite3.IntegrityError:
+            self.conn.rollback()
+            if self.conn.execute("SELECT id FROM phone_orders WHERE uuid=?",
+                                 (uuid,)).fetchone():
+                return None
+            return "Order number already exists"
+        return None
+
+    def sync_orders(self, device_uuid, orders):
+        with _PHONE_LOCK:
+            dev = self._require_active_device(device_uuid)
+            confirmed, rejected = [], []
+            for order in orders or []:
+                uuid = str(order.get("uuid") or "") if isinstance(order, dict) else ""
+                error = self._sync_one_order(dev, order)
+                if error:
+                    rejected.append({"uuid": uuid, "error": error})
+                else:
+                    confirmed.append(uuid)
+            self.conn.execute(
+                "UPDATE phone_devices SET last_sync=? WHERE id=?",
+                (datetime.now().isoformat(timespec="seconds"), dev["id"]))
+            self.conn.commit()
+            return {"confirmed": confirmed, "rejected": rejected,
+                    "catalog": self.catalog()}
+
+    def phone_order_items(self, phone_order_id):
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM phone_order_items WHERE phone_order_id=? ORDER BY id",
+            (phone_order_id,))]
+
+    def phone_orders(self, kind=None, order_date=None, device_code=None, search=""):
+        rows = self.conn.execute(
+            "SELECT * FROM phone_orders ORDER BY id").fetchall()
+        out = []
+        q = str(search or "").strip().lower()
+        for r in rows:
+            d = dict(r)
+            if kind and d["kind"] != kind:
+                continue
+            if order_date and d["order_date"] != order_date:
+                continue
+            if device_code and d["device_code"] != device_code:
+                continue
+            if q and q not in (d["client_name"] or "").lower() \
+                    and q not in (d["client_phone"] or "").lower() \
+                    and q not in (d["order_no"] or "").lower():
+                continue
+            d["items"] = self.phone_order_items(d["id"])
+            out.append(d)
+        return out
+
+    def client_phone_orders(self, client_id):
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM phone_orders WHERE client_id=? ORDER BY id",
+            (client_id,))]
+
+    def _saved_item_for(self, line):
+        if line.get("item_id"):
+            row = self.conn.execute("SELECT * FROM items WHERE id=?",
+                                    (line["item_id"],)).fetchone()
+            if row:
+                return row
+        return self.conn.execute(
+            "SELECT * FROM items WHERE name=? COLLATE NOCASE",
+            (line["name"],)).fetchone()
+
+    def make_bills_from_phone_orders(self, order_ids):
+        """Batch-bill synced phone orders. Stock-short orders are flagged
+        and skipped; the rest still bill. Already-billed orders are skipped,
+        so calling this twice never makes a duplicate bill."""
+        made, flagged = [], []
+        with _PHONE_LOCK:
+            for oid in order_ids or []:
+                row = self.conn.execute(
+                    "SELECT * FROM phone_orders WHERE id=?", (oid,)).fetchone()
+                if not row or row["kind"] != "order" or row["status"] != "synced":
+                    continue
+                lines = self.phone_order_items(oid)
+                if self.get("reduce_stock", "1") == "1":
+                    need = {}
+                    for line in lines:
+                        saved = self._saved_item_for(line)
+                        if saved:
+                            need[saved["id"]] = need.get(saved["id"], 0) + num(line["qty"])
+                    short = None
+                    for item_id, qty in need.items():
+                        saved = self.conn.execute(
+                            "SELECT name,stock FROM items WHERE id=?",
+                            (item_id,)).fetchone()
+                        if saved and qty > float(saved["stock"] or 0):
+                            short = (f"Stock Short: {saved['name']} need {money(qty)}, "
+                                     f"stock {money(saved['stock'])}")
+                            break
+                    if short:
+                        self.conn.execute(
+                            "UPDATE phone_orders SET reject_reason=? WHERE id=?",
+                            (short, oid))
+                        self.conn.commit()
+                        flagged.append({"order_id": oid, "order_no": row["order_no"],
+                                        "reason": short})
+                        continue
+                bill_items = []
+                for line in lines:
+                    saved = self._saved_item_for(line)
+                    bill_items.append({
+                        "name": line["name"], "qty": num(line["qty"]),
+                        "price": num(line["price"]),
+                        "purchase": float(saved["purchase"] or 0) if saved else 0,
+                        "unit": line["unit"] or "Pcs", "page": 1})
+                previous = self.previous_balance_for_client(row["client_id"])
+                bill_no = self.next_bill_no()
+                bill_id = self.save_bill(
+                    bill_no, date.today().strftime("%d %b %Y"),
+                    row["client_name"], row["client_phone"] or "", bill_items,
+                    0, previous, 0, order_ref=row["order_no"],
+                    client_id=row["client_id"])
+                self.conn.execute(
+                    "UPDATE phone_orders SET status='bill_made', bill_id=?,"
+                    " reject_reason='' WHERE id=?", (bill_id, oid))
+                self.conn.commit()
+                made.append({"order_id": oid, "bill_id": bill_id,
+                             "bill_no": bill_no})
+        return {"made": made, "flagged": flagged}
+
+    def mark_phone_orders_printed(self, order_ids):
+        done = []
+        for oid in order_ids or []:
+            row = self.conn.execute(
+                "SELECT status FROM phone_orders WHERE id=?", (oid,)).fetchone()
+            if row and row["status"] in ("bill_made", "printed"):
+                self.conn.execute(
+                    "UPDATE phone_orders SET status='printed', printed=1 WHERE id=?",
+                    (oid,))
+                done.append(oid)
+        self.conn.commit()
+        return done
+
+    def approve_phone_return(self, order_id, cash_refund=False):
+        """Separate RET- credit bill; the original bill is never touched.
+        Approving twice returns the same bill, never a duplicate."""
+        with _PHONE_LOCK:
+            row = self.conn.execute(
+                "SELECT * FROM phone_orders WHERE id=?", (order_id,)).fetchone()
+            if not row or row["kind"] != "return":
+                raise ValueError("Select a return first.")
+            if row["status"] == "return_approved" and row["bill_id"]:
+                bill = self.conn.execute("SELECT bill_no FROM bills WHERE id=?",
+                                         (row["bill_id"],)).fetchone()
+                return {"order_id": order_id, "bill_id": row["bill_id"],
+                        "bill_no": bill["bill_no"] if bill else "",
+                        "already": True}
+            if row["status"] != "return_pending":
+                raise ValueError("This return is not pending.")
+            lines = self.phone_order_items(order_id)
+            bill_items = []
+            for line in lines:
+                saved = self._saved_item_for(line)
+                bill_items.append({
+                    "name": line["name"], "qty": -num(line["qty"]),
+                    "price": num(line["price"]),
+                    "purchase": float(saved["purchase"] or 0) if saved else 0,
+                    "unit": line["unit"] or "Pcs", "page": 1})
+            total = sum(num(l["qty"]) * num(l["price"]) for l in lines)
+            previous = self.previous_balance_for_client(row["client_id"])
+            bill_no = f"RET-{int(self.get('next_return', '1')):06d}"
+            # Negative qty puts stock back through save_bill; paid=-total on a
+            # cash refund keeps a settled client's balance at 0.
+            bill_id = self.save_bill(
+                bill_no, date.today().strftime("%d %b %Y"),
+                row["client_name"], row["client_phone"] or "", bill_items,
+                0, previous, -total if cash_refund else 0,
+                order_ref=row["order_no"], client_id=row["client_id"])
+            self.set("next_return", int(self.get("next_return", "1")) + 1)
+            if self.get("reduce_stock", "1") != "1":
+                for line in lines:  # goods physically came back
+                    saved = self._saved_item_for(line)
+                    if saved:
+                        self.conn.execute(
+                            "UPDATE items SET stock=stock+? WHERE id=?",
+                            (num(line["qty"]), saved["id"]))
+            self.conn.execute(
+                "UPDATE phone_orders SET status='return_approved', bill_id=?,"
+                " reject_reason='' WHERE id=?", (bill_id, order_id))
+            self.conn.commit()
+            return {"order_id": order_id, "bill_id": bill_id,
+                    "bill_no": bill_no, "already": False}
+
+    def reject_phone_return(self, order_id, reason=""):
+        row = self.conn.execute(
+            "SELECT * FROM phone_orders WHERE id=?", (order_id,)).fetchone()
+        if not row or row["kind"] != "return":
+            raise ValueError("Select a return first.")
+        if row["status"] == "return_approved":
+            raise ValueError("This return is already approved.")
+        self.conn.execute(
+            "UPDATE phone_orders SET status='return_rejected', reject_reason=?"
+            " WHERE id=?", (str(reason or "").strip(), order_id))
+        self.conn.commit()
 
     # ----- suppliers (maal lene wali parties) -----
     def add_supplier(self, name, phone="", address="", cycle="Weekly"):
@@ -582,6 +1118,92 @@ class DB:
 
 
 
+# ----- phone sync HTTP server (stdlib only, daemon thread) -----
+def local_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    except OSError:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except OSError:
+            return "127.0.0.1"
+
+
+class _SyncHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _send(self, status, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle(self, method):
+        db = DB(self.server.db_path)  # own connection per request/thread
+        try:
+            parsed = urllib.parse.urlparse(self.path)
+            query = urllib.parse.parse_qs(parsed.query)
+            if method == "GET" and parsed.path == "/api/health":
+                self._send(200, {"ok": True,
+                                 "shop_name": db.get("shop_name", "My Shop")})
+            elif method == "GET" and parsed.path == "/api/catalog":
+                uuid = (query.get("device_uuid") or [""])[0]
+                self._send(200, db.catalog_for_device(uuid))
+            elif method == "POST" and parsed.path in ("/api/register", "/api/sync"):
+                length = int(self.headers.get("Content-Length") or 0)
+                try:
+                    body = json.loads(self.rfile.read(length) or b"{}")
+                except (ValueError, UnicodeDecodeError):
+                    raise SyncError(400, "Invalid JSON")
+                if not isinstance(body, dict):
+                    raise SyncError(400, "Invalid JSON")
+                if parsed.path == "/api/register":
+                    self._send(200, db.register_device(
+                        body.get("pairing_code"), body.get("mobile_name"),
+                        body.get("device_uuid")))
+                else:
+                    self._send(200, db.sync_orders(
+                        body.get("device_uuid"), body.get("orders") or []))
+            else:
+                self._send(404, {"error": "Not found"})
+        except SyncError as exc:
+            self._send(exc.status, {"error": exc.message, **exc.payload})
+        except Exception:
+            self._send(500, {"error": "Server error"})
+        finally:
+            db.conn.close()
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+
+def make_sync_server(db_path=DB_PATH, host="0.0.0.0", port=SYNC_PORT):
+    server = ThreadingHTTPServer((host, port), _SyncHandler)
+    server.daemon_threads = True
+    server.db_path = db_path
+    return server
+
+
+def start_sync_server(db_path=DB_PATH, host="0.0.0.0", port=SYNC_PORT):
+    """Start in a daemon thread; raises OSError if the port is busy."""
+    server = make_sync_server(db_path, host, port)
+    thread = threading.Thread(target=server.serve_forever, daemon=True,
+                              name="phone-sync")
+    thread.start()
+    return server, thread
+
+
 def make_pdf(path, shop, bill, items):
     """Minimal A5 (half A4) PDF, one page per 28 items. No external libraries."""
     def esc(s):
@@ -624,7 +1246,11 @@ def make_pdf(path, shop, bill, items):
         text(30, y, f"Bill No: {bill['bill_no']}" + (f"  (Page {pi+1})" if len(pages) > 1 else ""), 10, True)
         right(390, y, f"Date: {bill['bill_date']}", 10, True); y -= 14
         text(30, y, f"Client: {bill['client']}", 10, True)
-        right(390, y, f"Phone: {bill['phone']}", 10, True); y -= 17
+        right(390, y, f"Phone: {bill['phone']}", 10, True); y -= 14
+        order_ref = bill.get("order_ref") if isinstance(bill, dict) else None
+        if order_ref:
+            text(30, y, f"Order: {order_ref}", 10, True); y -= 14
+        y -= 3
         text(30, y, "Item", 10, True); text(245, y, "Qty", 10, True)
         text(305, y, "Price", 10, True); right(390, y, "Total", 10, True); y -= 6
         lines.append(f"0 g 30 {y} m 390 {y} l S"); y -= 14
@@ -846,7 +1472,7 @@ def store_license(db, key):
 
 def run_app():
     import tkinter as tk
-    from tkinter import ttk, messagebox, filedialog
+    from tkinter import ttk, messagebox, filedialog, simpledialog
 
     db = DB()
     root = tk.Tk()
@@ -892,7 +1518,7 @@ def run_app():
     content = tk.Frame(main_area, bg=GREY_BG)
     content.pack(fill="both", expand=True, padx=14, pady=10)
     sidebar_state = {"collapsed": False}
-    NAV_ICONS = {"Bill": "🧾", "Saved Items": "📦", "Old Bills": "🗂", "Suppliers": "🚚", "Report": "📊", "Settings": "⚙"}
+    NAV_ICONS = {"Bill": "🧾", "Saved Items": "📦", "Old Bills": "🗂", "Phone Orders": "📱", "Suppliers": "🚚", "Report": "📊", "Settings": "⚙"}
     brand_lbl = tk.Label(nav, text="▣ Billing App", bg=SIDEBAR, fg="white",
                          font=("Segoe UI", 15, "bold"), anchor="w")
     brand_lbl.pack(fill="x", pady=(6, 16), padx=8)
@@ -995,7 +1621,7 @@ def run_app():
         refresh_lock_ui()
         refreshers.get(name, lambda: None)()
 
-    for name in ["Bill", "Saved Items", "Old Bills", "Suppliers", "Report", "Settings"]:
+    for name in ["Bill", "Saved Items", "Old Bills", "Phone Orders", "Suppliers", "Report", "Settings"]:
         b = NavItem(nav, NAV_ICONS[name], name, lambda n=name: show(n), height=46)
         b.pack(fill="x", pady=3)
         nav_btns[name] = b
@@ -2027,6 +2653,409 @@ def run_app():
               command=lambda: (lambda bi: print_bill(bi[1], bi[0]) if bi[0] else None)(selected_bill())
               ).pack(side="left", padx=3, ipady=4, ipadx=12)
 
+    # ---------------- Phone Orders page (Android companion) ----------------
+    # Not PIN locked, like Bill / Old Bills: no purchase price or report here.
+    # Client search on this page is the phone-order history per client.
+    phone_page = pages["Phone Orders"]
+    sync_state = {"text": "Sync server: starting..."}
+    po_ticked = set()
+    po_seen = set()
+    po_view = {"name": "orders"}
+    po_orders_now = []
+    po_returns_now = []
+
+    po_top = tk.Frame(phone_page, bg=GREY_BG); po_top.pack(fill="x")
+    po_status_lbl = tk.Label(po_top, text=sync_state["text"], bg=GREY_BG, fg=NAVY,
+                             font=("Segoe UI", 10, "bold"))
+    po_status_lbl.pack(side="left", padx=3)
+    tk.Label(po_top, text="Pairing Code:", bg=GREY_BG,
+             font=("Segoe UI", 10, "bold")).pack(side="left", padx=(14, 2))
+    po_code_lbl = tk.Label(po_top, text="", bg=GREY_BG, fg=NAVY,
+                           font=("Segoe UI", 16, "bold"))
+    po_code_lbl.pack(side="left", padx=2)
+    tk.Button(po_top, text="New Code", bg="white", fg="black", font=("Segoe UI", 8, "bold"),
+              command=lambda: po_code_lbl.config(
+                  text=db.regenerate_pairing_code())).pack(side="left", padx=4)
+    tk.Button(po_top, text="Refresh", bg=NAVY, fg="white",
+              font=("Segoe UI", 8, "bold"),
+              command=lambda: refresh_phone()).pack(side="right", padx=3)
+    tk.Label(phone_page, bg=GREY_BG, fg="#666666", font=("Segoe UI", 8),
+             text="First time: if Windows Firewall asks, click Allow. "
+                  "Phone and PC must be on same shop WiFi.").pack(anchor="w", padx=3)
+
+    po_filter = tk.Frame(phone_page, bg=GREY_BG); po_filter.pack(fill="x", pady=3)
+    tk.Label(po_filter, text="Date:", bg=GREY_BG,
+             font=("Segoe UI", 9, "bold")).pack(side="left", padx=3)
+    po_date = tk.Entry(po_filter, font=("Segoe UI", 10), width=12)
+    po_date.insert(0, date.today().strftime("%d-%m-%Y"))
+    po_date.pack(side="left", ipady=2)
+    tk.Button(po_filter, text="📅", font=("Segoe UI", 10), relief="flat", bg=GREY_BG,
+              command=lambda: open_calendar(po_date)).pack(side="left", padx=2)
+    tk.Label(po_filter, text="Mobile:", bg=GREY_BG,
+             font=("Segoe UI", 9, "bold")).pack(side="left", padx=(10, 3))
+    po_mobile = ttk.Combobox(po_filter, values=["All Mobiles"], width=13,
+                             state="readonly", font=("Segoe UI", 10))
+    po_mobile.set("All Mobiles"); po_mobile.pack(side="left")
+    tk.Label(po_filter, text="Search Client:", bg=GREY_BG,
+             font=("Segoe UI", 9, "bold")).pack(side="left", padx=(10, 3))
+    po_search = tk.Entry(po_filter, font=("Segoe UI", 10), width=24)
+    po_search.pack(side="left", expand=True, fill="x", ipady=2, padx=(0, 3))
+    po_orders_btn = tk.Button(po_filter, text="Orders", bg=NAVY, fg="white",
+                              font=("Segoe UI", 8, "bold"),
+                              command=lambda: po_show_view("orders"))
+    po_orders_btn.pack(side="left", padx=3)
+    po_returns_btn = tk.Button(po_filter, text="Returns", bg="white", fg="black", font=("Segoe UI", 8, "bold"),
+                               command=lambda: po_show_view("returns"))
+    po_returns_btn.pack(side="left", padx=3)
+
+    po_body = tk.Frame(phone_page, bg=GREY_BG)
+    po_body.pack(fill="both", expand=True, pady=3)
+    # Right panel packed first so its width is guaranteed; the orders
+    # table then takes whatever space is left.
+    po_right = tk.Frame(po_body, bg=GREY_BG, width=310)
+    po_right.pack(side="right", fill="y", padx=(8, 0))
+    po_right.pack_propagate(False)
+    po_left = tk.Frame(po_body, bg=GREY_BG)
+    po_left.pack(side="left", fill="both", expand=True)
+
+    po_orders_frame = tk.Frame(po_left, bg=GREY_BG)
+    po_orders_frame.pack(fill="both", expand=True)
+    tf_po = tk.Frame(po_orders_frame, bg=GREY_BG)
+    tf_po.pack(fill="both", expand=True)
+    po_tree = tree(tf_po, ["Tick", "Order No", "Mobile", "Client", "Items", "Total", "Status"],
+                   [38, 112, 52, 122, 185, 72, 98], rows=10)
+    po_detail = tk.Label(po_orders_frame, text="Select an order to see its items. "
+                          "Click the tick box to select or remove an order.",
+                         bg=GREY_BG, font=("Segoe UI", 9), anchor="w",
+                         justify="left", wraplength=760)
+    po_detail.pack(fill="x", pady=3)
+    po_btns = tk.Frame(po_orders_frame, bg=GREY_BG); po_btns.pack(fill="x")
+    tk.Button(po_btns, text="Make All Bills and Print", bg=NAVY, fg="white",
+              font=("Segoe UI", 8, "bold"),
+              command=lambda: po_make_bills(print_them=True)).pack(side="left", padx=3)
+    tk.Button(po_btns, text="Make Bills Only (No Print)", bg="white", fg="black", font=("Segoe UI", 8, "bold"),
+              command=lambda: po_make_bills(print_them=False)).pack(side="left", padx=3)
+    tk.Button(po_btns, text="Reprint Selected Bills", bg="white", fg="black", font=("Segoe UI", 8, "bold"),
+              command=lambda: po_reprint()).pack(side="left", padx=3)
+
+    po_returns_frame = tk.Frame(po_left, bg=GREY_BG)
+    tf_pr = tk.Frame(po_returns_frame, bg=GREY_BG)
+    tf_pr.pack(fill="both", expand=True)
+    pr_tree = tree(tf_pr, ["Return No", "Mobile", "Client", "Items", "Total", "Reason", "Status"],
+                   [118, 52, 118, 175, 72, 105, 92], rows=10)
+    pr_detail = tk.Label(po_returns_frame, text="Select a return to see its items.",
+                         bg=GREY_BG, font=("Segoe UI", 9), anchor="w",
+                         justify="left", wraplength=760)
+    pr_detail.pack(fill="x", pady=3)
+    pr_btns = tk.Frame(po_returns_frame, bg=GREY_BG); pr_btns.pack(fill="x")
+    po_cash_var = tk.BooleanVar(value=False)
+    tk.Checkbutton(pr_btns, text="Cash Refund", variable=po_cash_var, bg=GREY_BG,
+                   font=("Segoe UI", 9, "bold")).pack(side="left", padx=3)
+    tk.Button(pr_btns, text="Approve Return", bg=NAVY, fg="white",
+              font=("Segoe UI", 8, "bold"),
+              command=lambda: po_approve_return()).pack(side="left", padx=3)
+    tk.Button(pr_btns, text="Reject Return", bg="white", fg="black", font=("Segoe UI", 8, "bold"),
+              command=lambda: po_reject_return()).pack(side="left", padx=3)
+
+    tk.Label(po_right, text="Mobiles (max 10 active)", bg=GREY_BG, fg=NAVY,
+             font=("Segoe UI", 11, "bold")).pack(anchor="w")
+    tk.Label(po_right, text="Disable? = not synced for 30+ days. "
+                            "Disabling frees a slot; history stays.",
+             bg=GREY_BG, fg="#666666", font=("Segoe UI", 8),
+             wraplength=280, justify="left").pack(anchor="w")
+    tf_pm = tk.Frame(po_right, bg=GREY_BG); tf_pm.pack(fill="both", expand=True)
+    # Built by hand (not tree()): the narrow side panel needs exact column
+    # widths so Last Sync / Status are never cut off.
+    pm_tree = ttk.Treeview(tf_pm, columns=["Code", "Name", "Last Sync", "Status"],
+                           show="headings", height=10)
+    for _c, _w in zip(["Code", "Name", "Last Sync", "Status"], [42, 96, 82, 62]):
+        pm_tree.heading(_c, text=_c)
+        pm_tree.column(_c, width=_w, minwidth=30, stretch=False,
+                       anchor="w" if _c == "Name" else "center")
+    _pm_sb = ttk.Scrollbar(tf_pm, orient="vertical", command=pm_tree.yview)
+    pm_tree.configure(yscrollcommand=_pm_sb.set)
+    pm_tree.pack(side="left", fill="both", expand=True)
+    _pm_sb.pack(side="right", fill="y")
+    tk.Button(po_right, text="Approve (New Code)", bg=NAVY, fg="white",
+              font=("Segoe UI", 8, "bold"),
+              command=lambda: po_approve_mobile()).pack(fill="x", pady=(4, 2))
+    po_restore_row = tk.Frame(po_right, bg=GREY_BG)
+    po_restore_row.pack(fill="x", pady=2)
+    tk.Label(po_restore_row, text="Old Code:", bg=GREY_BG,
+             font=("Segoe UI", 9, "bold")).pack(side="left")
+    po_restore_code = ttk.Combobox(po_restore_row, values=[], width=8,
+                                   state="readonly", font=("Segoe UI", 10))
+    po_restore_code.pack(side="left", padx=4)
+    tk.Button(po_restore_row, text="Restore Old Code", bg="white", fg="black",
+              font=("Segoe UI", 8, "bold"),
+              command=lambda: po_approve_mobile(restore=True)).pack(
+                  side="left", expand=True, fill="x")
+    tk.Button(po_right, text="Reject Selected Mobile", bg="white", fg="black", font=("Segoe UI", 8, "bold"),
+              command=lambda: po_reject_mobile()).pack(fill="x", pady=2)
+    tk.Button(po_right, text="Disable Selected Mobile", bg="white", fg="black", font=("Segoe UI", 8, "bold"),
+              command=lambda: po_disable_mobile()).pack(fill="x", pady=2)
+
+    def po_show_view(name):
+        po_view["name"] = name
+        po_orders_frame.pack_forget(); po_returns_frame.pack_forget()
+        (po_orders_frame if name == "orders" else po_returns_frame).pack(
+            fill="both", expand=True)
+        dark = db.get("theme", "white") == "dark"
+        off_bg, off_fg = ("#262c36", "#e8ecf1") if dark else (GREY_BG, "black")
+        po_orders_btn.config(bg=NAVY if name == "orders" else off_bg,
+                             fg="white" if name == "orders" else off_fg)
+        po_returns_btn.config(bg=NAVY if name == "returns" else off_bg,
+                              fg="white" if name == "returns" else off_fg)
+
+    def po_items_summary(order):
+        parts = [f"{i['name']} x{money(i['qty'])}" for i in order["items"]]
+        text = ", ".join(parts)
+        return f"{len(parts)}: {text[:60]}" if len(text) > 60 else f"{len(parts)}: {text}"
+
+    def po_status_text(order):
+        if order["status"] == "synced" and (order["reject_reason"] or "").startswith("Stock Short"):
+            return "Stock Short"
+        return {"synced": "Synced", "bill_made": "Bill Made", "printed": "Printed",
+                "return_pending": "Pending", "return_approved": "Approved",
+                "return_rejected": "Rejected"}.get(order["status"], order["status"])
+
+    def refresh_phone():
+        po_status_lbl.config(text=sync_state["text"])
+        po_code_lbl.config(text=db.pairing_code())
+        devices = db.phone_devices()
+        current = po_mobile.get()
+        po_mobile.config(values=["All Mobiles"] +
+                         [d["code"] for d in devices if d["code"]])
+        po_mobile.set(current if current in po_mobile["values"] else "All Mobiles")
+        try:
+            day = parse_date_iso(po_date.get())
+        except ValueError:
+            day = ""
+        code = None if po_mobile.get() == "All Mobiles" else po_mobile.get()
+        search = po_search.get()
+        po_orders_now[:] = db.phone_orders("order", day or None, code, search)
+        po_returns_now[:] = db.phone_orders("return", day or None, code, search)
+        po_tree.delete(*po_tree.get_children())
+        for o in po_orders_now:
+            if o["id"] not in po_seen:
+                po_seen.add(o["id"])
+                if o["status"] == "synced":
+                    po_ticked.add(o["id"])
+            if o["status"] != "synced":
+                po_ticked.discard(o["id"])
+            po_tree.insert("", "end", iid=str(o["id"]), values=(
+                "☑" if o["id"] in po_ticked else "☐", o["order_no"],
+                o["device_code"], o["client_name"], po_items_summary(o),
+                money(o["total"]), po_status_text(o)))
+        pr_tree.delete(*pr_tree.get_children())
+        for o in po_returns_now:
+            pr_tree.insert("", "end", iid=str(o["id"]), values=(
+                o["order_no"], o["device_code"], o["client_name"],
+                po_items_summary(o), money(o["total"]),
+                o["reason"] or o["reject_reason"] or "", po_status_text(o)))
+        pm_tree.delete(*pm_tree.get_children())
+        for d in devices:
+            stamp = (d["created_at"] if d["status"] == "pending"
+                     else d["last_sync"]) or ""
+            short = (f"{stamp[8:10]}-{stamp[5:7]} {stamp[11:16]}"
+                     if len(stamp) >= 16 else stamp)
+            status_text = {"pending": "Pending", "active": "Active"}.get(
+                d["status"], "Disabled")
+            if d["status"] == "active" and device_is_stale(d["last_sync"]):
+                status_text = "Disable?"
+            pm_tree.insert("", "end", iid=str(d["id"]), values=(
+                d["code"] or "—", d["name"] or "", short, status_text))
+        # Restore choices: old codes whose phone is disabled (not active).
+        restore_values = [d["code"] for d in devices
+                          if d["code"] and d["status"] == "disabled"]
+        current_restore = po_restore_code.get()
+        po_restore_code.config(values=restore_values)
+        po_restore_code.set(current_restore if current_restore in restore_values
+                            else (restore_values[0] if restore_values else ""))
+
+    def po_detail_text(order):
+        lines = [f"{i['name']} x {money(i['qty'])} {i['unit'] or 'Pcs'} @ "
+                 f"{money(i['price'])} = {money(num(i['qty']) * num(i['price']))}"
+                 for i in order["items"]]
+        extra = order["reject_reason"] or order["reason"] or ""
+        if order["original_bill_no"]:
+            extra = (extra + "  " if extra else "") + f"Original Bill: {order['original_bill_no']}"
+        return " | ".join(lines) + (f"   [{extra}]" if extra else "")
+
+    def po_click(event):
+        row = po_tree.identify_row(event.y)
+        if not row:
+            return
+        order = next((o for o in po_orders_now if str(o["id"]) == row), None)
+        if order:
+            po_detail.config(text=po_detail_text(order))
+        if po_tree.identify_column(event.x) == "#1" and order \
+                and order["status"] == "synced":
+            oid = int(row)
+            po_ticked.discard(oid) if oid in po_ticked else po_ticked.add(oid)
+            vals = list(po_tree.item(row, "values"))
+            vals[0] = "☑" if oid in po_ticked else "☐"
+            po_tree.item(row, values=vals)
+    po_tree.bind("<ButtonRelease-1>", po_click)
+
+    def pr_click(_event=None):
+        sel = pr_tree.selection()
+        if sel:
+            order = next((o for o in po_returns_now if str(o["id"]) == sel[0]), None)
+            if order:
+                pr_detail.config(text=po_detail_text(order))
+    pr_tree.bind("<<TreeviewSelect>>", pr_click)
+    po_date.bind("<KeyRelease>", lambda _e: refresh_phone())
+    po_search.bind("<KeyRelease>", lambda _e: refresh_phone())
+    po_mobile.bind("<<ComboboxSelected>>", lambda _e: refresh_phone())
+
+    def po_dispatch_print(bill_id):
+        """Make the A5 PDF and send it to the printer (fallback: open it).
+        Returns True only when dispatched/opened, so 'printed' stays true."""
+        bill, items = db.bill_with_items(bill_id)
+        if not bill:
+            return False
+        shop = {"shop_name": db.get("shop_name"), "shop_phone": db.get("shop_phone"),
+                "shop_address": db.get("shop_address")}
+        path = os.path.join(APP_DIR, f"{bill['bill_no']}.pdf")
+        try:
+            make_pdf(path, shop, bill, items)
+            if sys.platform.startswith("win"):
+                try:
+                    os.startfile(path, "print")  # noqa
+                except Exception:
+                    os.startfile(path)  # noqa
+            elif sys.platform == "darwin":
+                os.system(f'open "{path}"')
+            else:
+                os.system(f'xdg-open "{path}" >/dev/null 2>&1 &')
+            return True
+        except Exception:
+            return False
+
+    def po_sync_bill_no():
+        if not bill_items:
+            billno_e.delete(0, "end"); billno_e.insert(0, db.next_bill_no())
+
+    def po_make_bills(print_them):
+        ids = [o["id"] for o in po_orders_now
+               if o["id"] in po_ticked and o["status"] == "synced"]
+        if not ids:
+            messagebox.showwarning("Phone Orders", "Tick at least one synced order first.")
+            return
+        result = db.make_bills_from_phone_orders(ids)
+        printed = 0
+        if print_them:
+            done = [m["order_id"] for m in result["made"]
+                    if po_dispatch_print(m["bill_id"])]
+            printed = len(db.mark_phone_orders_printed(done))
+        po_sync_bill_no(); refresh_phone()
+        lines = [f"Bills made: {len(result['made'])}"]
+        if print_them:
+            lines.append(f"Printed: {printed}")
+        if result["flagged"]:
+            lines.append(f"Stock Short (not billed): {len(result['flagged'])}")
+            lines += [f"{f['order_no']}: {f['reason']}" for f in result["flagged"]]
+        messagebox.showinfo("Phone Orders", "\n".join(lines))
+
+    def po_reprint():
+        sel = [int(s) for s in po_tree.selection()]
+        ids = [o["id"] for o in po_orders_now if o["id"] in sel
+               and o["status"] in ("bill_made", "printed") and o["bill_id"]]
+        if not ids:
+            messagebox.showwarning("Phone Orders",
+                                   "Select a Bill Made / Printed order first.")
+            return
+        done = []
+        for o in po_orders_now:
+            if o["id"] in ids and po_dispatch_print(o["bill_id"]):
+                done.append(o["id"])
+        db.mark_phone_orders_printed(done)
+        refresh_phone()
+        messagebox.showinfo("Phone Orders", f"Reprinted: {len(done)} bill(s).")
+
+    def po_selected_return():
+        sel = pr_tree.selection()
+        if not sel:
+            messagebox.showwarning("Phone Orders", "Select a return first.")
+            return None
+        return int(sel[0])
+
+    def po_approve_return():
+        oid = po_selected_return()
+        if oid is None:
+            return
+        try:
+            result = db.approve_phone_return(oid, cash_refund=po_cash_var.get())
+        except ValueError as exc:
+            messagebox.showwarning("Phone Orders", str(exc)); return
+        printed = po_dispatch_print(result["bill_id"])
+        po_sync_bill_no(); refresh_phone()
+        messagebox.showinfo("Phone Orders",
+                            f"Return approved. Credit bill {result['bill_no']} made"
+                            + (" and sent to print." if printed else " (print failed)."))
+
+    def po_reject_return():
+        oid = po_selected_return()
+        if oid is None:
+            return
+        reason = simpledialog.askstring("Reject Return", "Reason for rejecting:",
+                                        parent=root)
+        if reason is None:
+            return
+        try:
+            db.reject_phone_return(oid, reason)
+        except ValueError as exc:
+            messagebox.showwarning("Phone Orders", str(exc)); return
+        refresh_phone()
+
+    def po_approve_mobile(restore=False):
+        sel = pm_tree.selection()
+        if not sel:
+            messagebox.showwarning("Phone Orders",
+                                   "Select a pending mobile first.")
+            return
+        restore_code = po_restore_code.get() if restore else None
+        if restore and not restore_code:
+            messagebox.showwarning(
+                "Phone Orders",
+                "No disabled old code to restore. Disable the old mobile "
+                "first, or use Approve (New Code).")
+            return
+        try:
+            code = db.approve_phone_device(int(sel[0]),
+                                           restore_code=restore_code)
+        except ValueError as exc:
+            messagebox.showwarning("Phone Orders", str(exc)); return
+        refresh_phone()
+        messagebox.showinfo("Phone Orders",
+                            f"Mobile approved. Its code is {code}. "
+                            "It will connect on its next sync.")
+
+    def po_reject_mobile():
+        sel = pm_tree.selection()
+        if not sel:
+            messagebox.showwarning("Phone Orders",
+                                   "Select a pending mobile first.")
+            return
+        if messagebox.askyesno("Phone Orders",
+                               "Reject this mobile? It will stay blocked."):
+            try:
+                db.reject_phone_device(int(sel[0]))
+            except ValueError as exc:
+                messagebox.showwarning("Phone Orders", str(exc)); return
+            refresh_phone()
+
+    def po_disable_mobile():
+        sel = pm_tree.selection()
+        if not sel:
+            messagebox.showwarning("Phone Orders", "Select a mobile first.")
+            return
+        if messagebox.askyesno("Phone Orders",
+                               "Disable this mobile? It will not be able to sync."):
+            db.disable_phone_device(int(sel[0]))
+            refresh_phone()
+
     # ---------------- Report page ----------------
     report_page = pages["Report"]
     report_lock = make_lock_panel(report_page, "Report Is Locked")
@@ -2848,6 +3877,7 @@ def run_app():
     for _page in pages.values():
         compact_buttons(_page)
     refreshers = {"Bill": refresh_bill, "Saved Items": refresh_items, "Old Bills": refresh_old,
+                  "Phone Orders": refresh_phone,
                   "Suppliers": refresh_suppliers, "Report": refresh_report, "Settings": refresh_settings}
     refresh_header()
     billno_e.insert(0, db.next_bill_no())
@@ -2864,6 +3894,18 @@ def run_app():
         login_page.place(relx=0, rely=0, relwidth=1, relheight=1)
         login_page.lift()
         login_pin.focus_set()
+    # Phone sync server: daemon thread, never blocks the GUI. A busy port
+    # (e.g. app already open) only changes the Phone Orders status text.
+    if _ok:
+        try:
+            start_sync_server(DB_PATH)
+            sync_state["text"] = f"Sync server: On — {local_ip()}:{SYNC_PORT}"
+        except OSError:
+            sync_state["text"] = (f"Sync server: Off — port {SYNC_PORT} is busy. "
+                                  "Close the other copy of this app and restart.")
+        refresh_phone()
+    else:
+        sync_state["text"] = "Sync server: Off — activate this computer first."
     if _ok and _left is not None and _warn is not None and _left <= _warn:
         root.after(600, lambda: messagebox.showwarning(
             "Subscription",

@@ -1,0 +1,498 @@
+import json
+import os
+import tempfile
+import urllib.error
+import urllib.request
+import uuid as uuidlib
+from datetime import date
+
+import pytest
+
+from main import DB, SyncError, device_is_stale, make_pdf, start_sync_server
+
+TODAY = date.today()
+DM = TODAY.strftime("%d-%m")
+
+
+def make_db(d):
+    return DB(os.path.join(d, "t.db"))
+
+
+def device_id(db, device_uuid):
+    return db.conn.execute("SELECT id FROM phone_devices WHERE device_uuid=?",
+                           (device_uuid,)).fetchone()[0]
+
+
+def register(db, name="Ahmed Mobile", device_uuid=None):
+    """Register + owner-approve (the normal connected-phone path)."""
+    device_uuid = device_uuid or str(uuidlib.uuid4())
+    res = db.register_device(db.pairing_code(), name, device_uuid)
+    assert res["pending_approval"] is True and res["device_code"] is None
+    code = db.approve_phone_device(device_id(db, device_uuid))
+    return device_uuid, code
+
+
+def order(code="M1", seq=1, kind="order", client="Ahmed", phone="03001111111",
+          items=None, client_id=None, oid=None, reason=""):
+    items = items if items is not None else [
+        {"item_id": None, "name": "Sugar 1kg", "qty": 2, "unit": "Pcs", "price": 120}]
+    no = f"{DM}-R-{code}-{seq:03d}" if kind == "return" else f"{DM}-{code}-{seq:03d}"
+    return {"uuid": oid or str(uuidlib.uuid4()), "order_no": no, "kind": kind,
+            "client_id": client_id, "client_name": client, "client_phone": phone,
+            "date": TODAY.isoformat(), "created_at": TODAY.isoformat(),
+            "reason": reason, "original_bill_no": "", "items": items}
+
+
+def synced_order_id(db, device_uuid, o):
+    res = db.sync_orders(device_uuid, [o])
+    assert res["confirmed"] == [o["uuid"]] and res["rejected"] == []
+    return db.conn.execute("SELECT id FROM phone_orders WHERE uuid=?",
+                           (o["uuid"],)).fetchone()[0]
+
+
+def test_register_pairing_codes_and_reregister():
+    with tempfile.TemporaryDirectory() as d:
+        db = make_db(d)
+        with pytest.raises(SyncError) as e:
+            db.register_device("000000" if db.pairing_code() != "000000" else "111111",
+                               "X", str(uuidlib.uuid4()))
+        assert e.value.status == 403
+        codes = []
+        first_uuid = None
+        for i in range(5):
+            u, code = register(db, f"Mobile {i + 1}")
+            first_uuid = first_uuid or u
+            codes.append(code)
+        assert codes == ["M1", "M2", "M3", "M4", "M5"]
+        # same device again: same code, name updated, no new device
+        res = db.register_device(db.pairing_code(), "Ahmed New Name", first_uuid)
+        assert res["device_code"] == "M1"
+        assert len(db.phone_devices()) == 5
+        assert db.phone_devices()[0]["name"] == "Ahmed New Name"
+        db.conn.close()
+
+
+def test_max_10_active_disabled_rejected_code_never_reused():
+    with tempfile.TemporaryDirectory() as d:
+        db = make_db(d)
+        uuids = [register(db)[0] for _ in range(10)]
+        eleventh = str(uuidlib.uuid4())
+        res = db.register_device(db.pairing_code(), "Eleventh", eleventh)
+        assert res["pending_approval"] is True  # waits, does not connect
+        with pytest.raises(ValueError, match="10 mobiles are already active"):
+            db.approve_phone_device(device_id(db, eleventh))
+        db.disable_phone_device(db.phone_devices()[0]["id"])  # M1 disabled
+        # disabled device cannot catalog, sync or re-register
+        with pytest.raises(SyncError) as e:
+            db.catalog_for_device(uuids[0])
+        assert e.value.status == 403
+        with pytest.raises(SyncError):
+            db.sync_orders(uuids[0], [order()])
+        with pytest.raises(SyncError):
+            db.register_device(db.pairing_code(), "Again", uuids[0])
+        with pytest.raises(SyncError):  # unknown device
+            db.catalog_for_device(str(uuidlib.uuid4()))
+        # the waiting mobile may now be approved, but gets M11, never M1
+        assert db.approve_phone_device(device_id(db, eleventh)) == "M11"
+        db.conn.close()
+
+
+def test_catalog_never_contains_purchase_price():
+    with tempfile.TemporaryDirectory() as d:
+        db = make_db(d)
+        # direct insert: add_item rightly blocks sale below purchase
+        db.conn.execute("INSERT INTO items(name,stock,purchase,sale,barcode,unit)"
+                        " VALUES('Sugar 1kg',100,987654,120,'8964001234567','Pcs')")
+        db.conn.commit()
+        db.find_or_create_client("Ahmed", "03001111111")
+        u, _ = register(db)
+        cat = db.catalog_for_device(u)
+        blob = json.dumps(cat)
+        assert "purchase" not in blob and "987654" not in blob
+        assert cat["items"][0] == {"id": 1, "name": "Sugar 1kg", "sale": 120.0,
+                                   "unit": "Pcs", "barcode": "8964001234567",
+                                   "stock": 100.0}
+        assert cat["clients"][0]["name"] == "Ahmed" and cat["server_time"]
+        db.conn.close()
+
+
+def test_sync_idempotent_mismatch_and_validation():
+    with tempfile.TemporaryDirectory() as d:
+        db = make_db(d)
+        db.add_item("Sugar 1kg", 100, 100, 120)
+        u, code = register(db)
+        o = order(code)
+        oid = synced_order_id(db, u, o)
+        # re-sync same uuid: confirmed again, no duplicate row
+        res = db.sync_orders(u, [o])
+        assert res["confirmed"] == [o["uuid"]]
+        assert db.conn.execute("SELECT COUNT(*) FROM phone_orders").fetchone()[0] == 1
+        # order number of another mobile is rejected
+        bad = order("M2", seq=2)
+        res = db.sync_orders(u, [bad])
+        assert res["confirmed"] == [] and res["rejected"][0]["uuid"] == bad["uuid"]
+        # empty items / zero qty / missing client rejected
+        for bad in (order(code, 3, items=[]),
+                    order(code, 4, items=[{"name": "Sugar 1kg", "qty": 0, "price": 120}]),
+                    order(code, 5, client="")):
+            assert db.sync_orders(u, [bad])["rejected"]
+        # status preserved on re-sync even after the bill is made
+        db.make_bills_from_phone_orders([oid])
+        assert db.sync_orders(u, [o])["confirmed"] == [o["uuid"]]
+        row = db.conn.execute("SELECT status FROM phone_orders WHERE id=?",
+                              (oid,)).fetchone()
+        assert row[0] == "bill_made"
+        assert db.conn.execute("SELECT COUNT(*) FROM bills").fetchone()[0] == 1
+        db.conn.close()
+
+
+def test_batch_bills_balance_chain_stock_and_no_duplicates():
+    with tempfile.TemporaryDirectory() as d:
+        db = make_db(d)
+        sugar = db.add_item("Sugar 1kg", 100, 100, 120)
+        db.save_bill("BILL-000001", "20 Dec 2026", "Ahmed", "03001111111",
+                     [{"name": "Sugar 1kg", "qty": 1, "price": 5000, "purchase": 100}],
+                     0, 0, 0)  # existing balance 5000, stock 99
+        u, code = register(db)
+        client_id = db.find_client("Ahmed", "03001111111")["id"]
+        o1 = order(code, 1, client_id=client_id, items=[
+            {"item_id": sugar, "name": "Sugar 1kg", "qty": 2, "unit": "Pcs", "price": 120}])
+        o2 = order(code, 2, client_id=client_id, items=[
+            {"item_id": sugar, "name": "Sugar 1kg", "qty": 3, "unit": "Pcs", "price": 120}])
+        ids = [synced_order_id(db, u, o1), synced_order_id(db, u, o2)]
+        result = db.make_bills_from_phone_orders(ids)
+        assert [m["bill_no"] for m in result["made"]] == ["BILL-000002", "BILL-000003"]
+        assert result["flagged"] == []
+        bills = db.conn.execute(
+            "SELECT * FROM bills WHERE order_ref<>'' ORDER BY id").fetchall()
+        assert [(b["subtotal"], b["previous"], b["balance"]) for b in bills] == [
+            (240, 5000, 5240), (360, 5240, 5600)]  # balance chains per client
+        assert [b["order_ref"] for b in bills] == [o1["order_no"], o2["order_no"]]
+        assert db.search_items("Sugar")[0]["stock"] == 94  # 99 - 2 - 3
+        assert db.next_bill_no() == "BILL-000004"
+        # second batch call: no duplicate bills
+        assert db.make_bills_from_phone_orders(ids) == {"made": [], "flagged": []}
+        assert db.conn.execute("SELECT COUNT(*) FROM bills").fetchone()[0] == 3
+        # printed marking, reprint keeps printed
+        db.mark_phone_orders_printed(ids)
+        db.mark_phone_orders_printed(ids)
+        assert [r[0] for r in db.conn.execute(
+            "SELECT status FROM phone_orders ORDER BY id")] == ["printed", "printed"]
+        db.conn.close()
+
+
+def test_stock_short_order_flagged_others_still_billed():
+    with tempfile.TemporaryDirectory() as d:
+        db = make_db(d)
+        db.add_item("Sugar 1kg", 5, 100, 120)
+        db.add_item("Tea Leaves 250g", 10, 380, 450)
+        u, code = register(db)
+        big = order(code, 1, items=[
+            {"name": "Sugar 1kg", "qty": 10, "unit": "Pcs", "price": 120}])
+        small = order(code, 2, client="Bilal", phone="03212222222", items=[
+            {"name": "Tea Leaves 250g", "qty": 1, "unit": "Pcs", "price": 450}])
+        ids = [synced_order_id(db, u, big), synced_order_id(db, u, small)]
+        result = db.make_bills_from_phone_orders(ids)
+        assert [m["order_id"] for m in result["made"]] == [ids[1]]
+        assert result["flagged"][0]["order_id"] == ids[0]
+        assert "Stock Short" in result["flagged"][0]["reason"]
+        row = db.conn.execute("SELECT status,reject_reason FROM phone_orders WHERE id=?",
+                              (ids[0],)).fetchone()
+        assert row[0] == "synced" and "Stock Short" in row[1]
+        assert db.search_items("Sugar")[0]["stock"] == 5  # untouched
+        # with reduce_stock off there is no stock flag
+        db.set("reduce_stock", "0")
+        result = db.make_bills_from_phone_orders([ids[0]])
+        assert len(result["made"]) == 1 and result["flagged"] == []
+        db.conn.close()
+
+
+def _return_setup(db):
+    db.add_item("Sugar 1kg", 100, 100, 120)
+    u, code = register(db)
+    return u, code
+
+
+def test_return_approve_credit_bill_balance_and_stock():
+    with tempfile.TemporaryDirectory() as d:
+        db = make_db(d)
+        u, code = _return_setup(db)
+        db.save_bill("BILL-000001", "20 Dec 2026", "Ahmed", "03001111111",
+                     [{"name": "Sugar 1kg", "qty": 1, "price": 50000, "purchase": 100}],
+                     0, 0, 0)  # balance 50000, stock 99
+        old_bill = tuple(db.conn.execute("SELECT * FROM bills WHERE id=1").fetchone())
+        ret = order(code, 1, kind="return", reason="Damaged", items=[
+            {"name": "Sugar 1kg", "qty": 2, "unit": "Pcs", "price": 2500}])  # 5000
+        oid = synced_order_id(db, u, ret)
+        assert db.conn.execute("SELECT status FROM phone_orders WHERE id=?",
+                               (oid,)).fetchone()[0] == "return_pending"
+        result = db.approve_phone_return(oid)
+        assert result["bill_no"] == "RET-000001"
+        bill = db.conn.execute("SELECT * FROM bills WHERE id=?",
+                               (result["bill_id"],)).fetchone()
+        assert (bill["subtotal"], bill["previous"], bill["paid"], bill["balance"]) == \
+            (-5000, 50000, 0, 45000)
+        assert bill["order_ref"] == ret["order_no"]
+        assert db.search_items("Sugar")[0]["stock"] == 101  # 99 + 2 back in
+        assert db.next_bill_no() == "BILL-000002"  # RET does not eat BILL series
+        # original bill row completely unchanged
+        assert tuple(db.conn.execute("SELECT * FROM bills WHERE id=1").fetchone()) == old_bill
+        # double approve: same bill, no duplicate, stock not added twice
+        again = db.approve_phone_return(oid)
+        assert again["bill_id"] == result["bill_id"] and again["already"]
+        assert db.conn.execute("SELECT COUNT(*) FROM bills").fetchone()[0] == 2
+        assert db.search_items("Sugar")[0]["stock"] == 101
+        db.conn.close()
+
+
+def test_return_cash_refund_keeps_zero_balance_and_reject():
+    with tempfile.TemporaryDirectory() as d:
+        db = make_db(d)
+        u, code = _return_setup(db)
+        db.save_bill("BILL-000001", "20 Dec 2026", "Ahmed", "03001111111",
+                     [{"name": "Sugar 1kg", "qty": 1, "price": 5000, "purchase": 100}],
+                     0, 0, 5000)  # fully paid, balance 0
+        ret = order(code, 1, kind="return", items=[
+            {"name": "Sugar 1kg", "qty": 1, "unit": "Pcs", "price": 5000}])
+        oid = synced_order_id(db, u, ret)
+        result = db.approve_phone_return(oid, cash_refund=True)
+        bill = db.conn.execute("SELECT * FROM bills WHERE id=?",
+                               (result["bill_id"],)).fetchone()
+        assert bill["paid"] == -5000 and bill["balance"] == 0
+        # reject flow
+        ret2 = order(code, 2, kind="return", items=[
+            {"name": "Sugar 1kg", "qty": 1, "unit": "Pcs", "price": 120}])
+        oid2 = synced_order_id(db, u, ret2)
+        db.reject_phone_return(oid2, "Item used")
+        row = db.conn.execute("SELECT status,reject_reason FROM phone_orders WHERE id=?",
+                              (oid2,)).fetchone()
+        assert tuple(row) == ("return_rejected", "Item used")
+        with pytest.raises(ValueError):
+            db.approve_phone_return(oid2)
+        db.conn.close()
+
+
+def test_client_phone_orders_history():
+    with tempfile.TemporaryDirectory() as d:
+        db = make_db(d)
+        u, code = register(db)
+        oid = synced_order_id(db, u, order(code, 1))
+        client_id = db.conn.execute("SELECT client_id FROM phone_orders WHERE id=?",
+                                    (oid,)).fetchone()[0]
+        rows = db.client_phone_orders(client_id)
+        assert [r["id"] for r in rows] == [oid]
+        assert db.client_phone_orders(99999) == []
+        db.conn.close()
+
+
+def test_pdf_shows_order_ref_and_negative_return():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "ret.pdf")
+        make_pdf(p, {"shop_name": "Test Shop", "shop_phone": "", "shop_address": ""},
+                 {"bill_no": "RET-000001", "bill_date": "24 Dec 2026",
+                  "client": "Ahmed", "phone": "0300", "subtotal": -5000,
+                  "discount": 0, "previous": 0, "grand": -5000, "paid": -5000,
+                  "balance": 0, "order_ref": f"{DM}-R-M1-001"},
+                 [{"name": "Sugar", "qty": -2, "price": 2500, "unit": "Pcs"}])
+        data = open(p, "rb").read()
+        assert data[:4] == b"%PDF"
+        assert f"Order: {DM}-R-M1-001".encode() in data
+        assert b"-5,000" in data
+
+
+def _http(method, url, body=None):
+    req = urllib.request.Request(
+        url, method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def test_http_server_end_to_end_ephemeral_port():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "t.db")
+        db = DB(path)
+        db.add_item("Sugar 1kg", 100, 100, 120)
+        code = db.pairing_code()
+        db.conn.close()
+        server, _thread = start_sync_server(path, host="127.0.0.1", port=0)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            status, body = _http("GET", base + "/api/health")
+            assert status == 200 and body["ok"] is True and body["shop_name"]
+            device_uuid = str(uuidlib.uuid4())
+            status, body = _http("POST", base + "/api/register",
+                                 {"pairing_code": "000000" if code != "000000" else "111111",
+                                  "mobile_name": "Ahmed Mobile",
+                                  "device_uuid": device_uuid})
+            assert status == 403 and body["error"] == "Wrong pairing code"
+            status, _ = _http("GET", base + f"/api/catalog?device_uuid={device_uuid}")
+            assert status == 403  # not registered yet
+            status, body = _http("POST", base + "/api/register",
+                                 {"pairing_code": code, "mobile_name": "Ahmed Mobile",
+                                  "device_uuid": device_uuid})
+            assert status == 200 and body["pending_approval"] is True
+            assert body["device_code"] is None
+            status, body = _http("GET", base + f"/api/catalog?device_uuid={device_uuid}")
+            assert status == 403 and body["pending_approval"] is True
+            assert body["error"] == "Waiting for owner approval on PC"
+            db2 = DB(path)  # owner approves on the PC
+            assert db2.approve_phone_device(device_id(db2, device_uuid)) == "M1"
+            db2.conn.close()
+            status, body = _http("POST", base + "/api/register",
+                                 {"pairing_code": code, "mobile_name": "Ahmed Mobile",
+                                  "device_uuid": device_uuid})
+            assert status == 200 and body["device_code"] == "M1"
+            status, body = _http("GET", base + f"/api/catalog?device_uuid={device_uuid}")
+            assert status == 200 and body["items"][0]["name"] == "Sugar 1kg"
+            assert "purchase" not in json.dumps(body)
+            o = order("M1", 1)
+            status, body = _http("POST", base + "/api/sync",
+                                 {"device_uuid": device_uuid, "orders": [o]})
+            assert status == 200 and body["confirmed"] == [o["uuid"]]
+            assert body["catalog"]["items"]
+            status, _ = _http("GET", base + "/api/nope")
+            assert status == 404
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def test_pending_approval_blocks_until_owner_approves():
+    with tempfile.TemporaryDirectory() as d:
+        db = make_db(d)
+        db.add_item("Sugar 1kg", 100, 100, 120)
+        u = str(uuidlib.uuid4())
+        res = db.register_device(db.pairing_code(), "Ahmed Mobile", u)
+        assert res["pending_approval"] is True and res["device_code"] is None
+        # correct pairing code alone: catalog and sync both blocked
+        with pytest.raises(SyncError) as e:
+            db.catalog_for_device(u)
+        assert e.value.status == 403 and e.value.payload["pending_approval"]
+        with pytest.raises(SyncError):
+            db.sync_orders(u, [order("M1", 1)])
+        # polling re-register while pending: same state, no duplicate row
+        res = db.register_device(db.pairing_code(), "Ahmed Mobile", u)
+        assert res["pending_approval"] is True
+        assert len(db.phone_devices()) == 1
+        assert db.phone_devices()[0]["code"] is None  # no code burned
+        # owner approves -> code assigned, sync works, re-register gives code
+        assert db.approve_phone_device(device_id(db, u)) == "M1"
+        res = db.register_device(db.pairing_code(), "Ahmed Mobile", u)
+        assert res["device_code"] == "M1" and res["pending_approval"] is False
+        synced_order_id(db, u, order("M1", 1))
+        db.conn.close()
+
+
+def test_rejected_registration_stays_blocked():
+    with tempfile.TemporaryDirectory() as d:
+        db = make_db(d)
+        u = str(uuidlib.uuid4())
+        db.register_device(db.pairing_code(), "Unknown Mobile", u)
+        db.reject_phone_device(device_id(db, u))
+        with pytest.raises(SyncError):
+            db.catalog_for_device(u)
+        with pytest.raises(SyncError):  # cannot silently re-register
+            db.register_device(db.pairing_code(), "Unknown Mobile", u)
+        with pytest.raises(ValueError):  # and cannot be approved after reject
+            db.approve_phone_device(device_id(db, u))
+        db.conn.close()
+
+
+def test_reinstall_new_uuid_new_code_history_unchanged():
+    with tempfile.TemporaryDirectory() as d:
+        db = make_db(d)
+        db.add_item("Sugar 1kg", 100, 100, 120)
+        old_uuid, old_code = register(db, "Ahmed Mobile")
+        oid = synced_order_id(db, old_uuid, order(old_code, 1))
+        # uninstall/reinstall: same phone, same name, NEW device_uuid
+        new_uuid = str(uuidlib.uuid4())
+        res = db.register_device(db.pairing_code(), "Ahmed Mobile", new_uuid)
+        assert res["pending_approval"] is True  # never connects silently
+        assert db.approve_phone_device(device_id(db, new_uuid)) == "M2"
+        synced_order_id(db, new_uuid, order("M2", 1))
+        # old code/history stay on the PC, untouched
+        rows = db.conn.execute(
+            "SELECT order_no,device_code,status FROM phone_orders ORDER BY id").fetchall()
+        assert [tuple(r) for r in rows] == [(f"{DM}-M1-001", "M1", "synced"),
+                                            (f"{DM}-M2-001", "M2", "synced")]
+        # old device is disableable; its history still remains
+        db.disable_phone_device(device_id(db, old_uuid))
+        with pytest.raises(SyncError):
+            db.sync_orders(old_uuid, [order("M1", 2)])
+        assert db.conn.execute(
+            "SELECT COUNT(*) FROM phone_orders WHERE id=?", (oid,)).fetchone()[0] == 1
+        db.conn.close()
+
+
+def test_restore_old_code_after_disable_blocked_while_active():
+    with tempfile.TemporaryDirectory() as d:
+        db = make_db(d)
+        db.add_item("Sugar 1kg", 100, 100, 120)
+        old_uuid, old_code = register(db, "Ahmed Mobile")
+        assert old_code == "M1"
+        synced_order_id(db, old_uuid, order("M1", 1))
+        # reinstalled phone registers (new uuid), owner wants M1 back
+        new_uuid = str(uuidlib.uuid4())
+        db.register_device(db.pairing_code(), "Ahmed Mobile", new_uuid)
+        # blocked while the old device is still active
+        with pytest.raises(ValueError, match="still active"):
+            db.approve_phone_device(device_id(db, new_uuid), restore_code="M1")
+        with pytest.raises(ValueError, match="does not exist"):
+            db.approve_phone_device(device_id(db, new_uuid), restore_code="M9")
+        # owner disables old device, then restore succeeds
+        db.disable_phone_device(device_id(db, old_uuid))
+        assert db.approve_phone_device(device_id(db, new_uuid),
+                                       restore_code="M1") == "M1"
+        res = db.register_device(db.pairing_code(), "Ahmed Mobile", new_uuid)
+        assert res["device_code"] == "M1"
+        # new orders continue under M1; history under M1 intact
+        synced_order_id(db, new_uuid, order("M1", 2))
+        rows = db.conn.execute(
+            "SELECT order_no FROM phone_orders WHERE device_code='M1'"
+            " ORDER BY id").fetchall()
+        assert [r[0] for r in rows] == [f"{DM}-M1-001", f"{DM}-M1-002"]
+        # default approval still gives a fresh new code (M2, not reused M1)
+        third = str(uuidlib.uuid4())
+        db.register_device(db.pairing_code(), "Bilal Mobile", third)
+        assert db.approve_phone_device(device_id(db, third)) == "M2"
+        db.conn.close()
+
+
+def test_active_limit_only_phone_changes_never_fill_it():
+    """Changing phone 15 times: limit is 10 ACTIVE, not lifetime.
+    Codes keep rising (M11, M12...), disabling frees a slot, and the
+    disabled phone's order history stays on the PC."""
+    with tempfile.TemporaryDirectory() as d:
+        db = make_db(d)
+        db.add_item("Sugar 1kg", 100, 100, 120)
+        codes = []
+        for i in range(15):
+            u, code = register(db, f"Phone {i + 1}")
+            codes.append(code)
+            if i == 0:  # history under M1 must survive disabling
+                synced_order_id(db, u, order(code=code))
+            # owner disables the old phone before the next change;
+            # only one phone is ever active in this cycle
+            db.disable_phone_device(device_id(db, u))
+        assert codes == [f"M{i + 1}" for i in range(15)]
+        active = db.conn.execute(
+            "SELECT COUNT(*) FROM phone_devices WHERE status='active'"
+        ).fetchone()[0]
+        assert active == 0
+        hist = db.phone_orders("order", None, "M1", "")
+        assert len(hist) == 1 and hist[0]["device_code"] == "M1"
+        db.conn.close()
+
+
+def test_device_is_stale_30_days():
+    from datetime import timedelta
+    assert device_is_stale((TODAY - timedelta(days=30)).isoformat(), TODAY)
+    assert device_is_stale((TODAY - timedelta(days=90)).isoformat(), TODAY)
+    assert not device_is_stale((TODAY - timedelta(days=29)).isoformat(), TODAY)
+    assert not device_is_stale("", TODAY)
+    assert not device_is_stale("not-a-date", TODAY)
