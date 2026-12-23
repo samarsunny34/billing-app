@@ -595,6 +595,61 @@ def license_ok(stored_key):
     return hmac.compare_digest(str(stored_key or "").strip().upper(),
                                activation_key_for(machine_code()))
 
+
+PLANS = {"M": (30, 5, "Monthly"), "Q": (90, 10, "Quarterly"),
+         "Y": (365, 15, "Yearly"), "L": (None, None, "Lifetime")}
+
+def subscription_key_for(code, plan, expiry_yyyymmdd):
+    msg = f"{code.strip().upper()}|{plan}|{expiry_yyyymmdd}"
+    mac = hmac.new(_lic_secret(), msg.encode(), hashlib.sha256).hexdigest().upper()
+    return f"{plan}-{expiry_yyyymmdd}-{mac[:4]}-{mac[4:8]}-{mac[8:12]}"
+
+def parse_license_key(key, code=None):
+    """Return {'plan','expiry'(date or None)} or None if key is invalid.
+    Old keys (no plan prefix) are Lifetime."""
+    from datetime import datetime
+    k = str(key or "").strip().upper().replace(" ", "")
+    code = code or machine_code()
+    parts = k.split("-")
+    if len(parts) == 5 and parts[0] in PLANS and len(parts[1]) == 8 and parts[1].isdigit():
+        plan, exp = parts[0], parts[1]
+        if hmac.compare_digest(k, subscription_key_for(code, plan, exp)):
+            try:
+                expiry = datetime.strptime(exp, "%Y%m%d").date()
+            except ValueError:
+                return None
+            return {"plan": plan, "expiry": None if plan == "L" else expiry}
+        return None
+    expected = activation_key_for(code)
+    if hmac.compare_digest(k, expected) or hmac.compare_digest(k.replace("-", ""), expected.replace("-", "")):
+        return {"plan": "L", "expiry": None}
+    return None
+
+def license_status(db):
+    """(ok, plan_name, expiry, days_left, warn_days)"""
+    from datetime import date as _date
+    info = parse_license_key(db.get("license_key", ""))
+    if not info:
+        return (False, "", None, None, None)
+    days, warn, name = PLANS[info["plan"]]
+    if info["expiry"] is None:
+        return (True, name, None, None, None)
+    left = (info["expiry"] - _date.today()).days
+    return (left >= 0, name, info["expiry"], left, warn)
+
+def store_license(db, key):
+    info = parse_license_key(key)
+    if not info:
+        return None
+    from datetime import date as _date
+    if info["expiry"] is not None and info["expiry"] < _date.today():
+        return "expired"
+    db.set("license_key", str(key).strip().upper())
+    db.set("license_plan", info["plan"])
+    db.set("license_expiry", info["expiry"].isoformat() if info["expiry"] else "")
+    return info
+
+
 def run_app():
     import tkinter as tk
     from tkinter import ttk, messagebox, filedialog
@@ -2099,13 +2154,15 @@ def run_app():
              bg="white", fg="#666666", font=("Segoe UI", 11), justify="center").pack(pady=(14, 4))
     tk.Label(act_inner, text=machine_code(), bg="white", fg=NAVY,
              font=("Segoe UI", 20, "bold")).pack(pady=4)
-    act_key = tk.Entry(act_inner, font=("Segoe UI", 14, "bold"), width=24, justify="center")
+    act_key = tk.Entry(act_inner, font=("Segoe UI", 14, "bold"), width=34, justify="center")
     act_key.pack(ipady=6, pady=(8, 2))
     act_msg = tk.Label(act_inner, text="", bg="white", fg=RED, font=("Segoe UI", 11, "bold"))
     act_msg.pack(pady=4)
     def try_activate(_=None):
-        if license_ok(act_key.get()):
-            db.set("license_key", act_key.get().strip().upper())
+        res = store_license(db, act_key.get())
+        if res == "expired":
+            act_msg.config(text="This key has expired. Please contact Samar Sunny: 03052503676")
+        elif res:
             act_page.place_forget()
             if db.pin_is_set():
                 login_page.place(relx=0, rely=0, relwidth=1, relheight=1)
@@ -2125,13 +2182,21 @@ def run_app():
     refresh_bill()
     show("Bill")
     apply_theme()
-    if not license_ok(db.get("license_key", "")):
+    _ok, _plan, _exp, _left, _warn = license_status(db)
+    if not _ok:
+        if _plan:
+            act_msg.config(text="Your subscription has ended. Please contact Samar Sunny: 03052503676")
         act_page.place(relx=0, rely=0, relwidth=1, relheight=1)
         act_page.lift(); act_key.focus_set()
     elif db.pin_is_set():
         login_page.place(relx=0, rely=0, relwidth=1, relheight=1)
         login_page.lift()
         login_pin.focus_set()
+    if _ok and _left is not None and _warn is not None and _left <= _warn:
+        root.after(600, lambda: messagebox.showwarning(
+            "Subscription",
+            f"Your {_plan} subscription will end in {_left} day(s) on {_exp}. "
+            "Please contact Samar Sunny: 03052503676"))
     root.mainloop()
 
 

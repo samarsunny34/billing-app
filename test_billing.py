@@ -47,7 +47,8 @@ import sqlite3
 import pytest
 from main import (add_scanned_item, looks_like_barcode, normalize_barcode,
                   pin_lockout_seconds, purchase_price_visible, report_profit,
-                  valid_pin)
+                  valid_pin, machine_code, activation_key_for,
+                  subscription_key_for, parse_license_key)
 
 def test_barcode_lookup_search_and_duplicate_blocked():
     with tempfile.TemporaryDirectory() as d:
@@ -240,3 +241,14 @@ def test_seller_reset_clearing_pin_keys_keeps_all_data():
         assert db.conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0]==1
         db.set_pin("7777"); assert db.verify_pin("7777")  # shopkeeper sets new PIN
         db.conn.close()
+
+def test_subscription_keys():
+    from datetime import date, timedelta
+    code = machine_code()
+    for plan, days in (("M", 30), ("Q", 90), ("Y", 365)):
+        exp = (date.today() + timedelta(days=days)).strftime("%Y%m%d")
+        info = parse_license_key(subscription_key_for(code, plan, exp))
+        assert info["plan"] == plan
+        assert info["expiry"] == date.today() + timedelta(days=days)
+    assert parse_license_key(activation_key_for(code))["plan"] == "L"
+    assert parse_license_key("Y-20271223-XXXX-XXXX-XXXX") is None
