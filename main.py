@@ -847,11 +847,11 @@ def run_app():
         pass
     style.configure("Treeview", font=("Segoe UI", 9), rowheight=17)
     style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
-    style.configure("TButton", font=("Segoe UI", 11), padding=6)
-    style.configure("Primary.TButton", font=("Segoe UI", 11, "bold"))
+    style.configure("TButton", font=("Segoe UI", 8, "bold"), padding=(8, 1))
+    style.configure("Primary.TButton", font=("Segoe UI", 8, "bold"), padding=(8, 1))
 
     SIDEBAR = NAVY
-    sidebar = tk.Frame(root, bg=SIDEBAR, width=210)
+    sidebar = tk.Frame(root, bg=SIDEBAR, width=240)
     sidebar.pack(side="left", fill="y")
     sidebar.pack_propagate(False)
     main_area = tk.Frame(root, bg=GREY_BG)
@@ -866,7 +866,7 @@ def run_app():
     shop_phone_lbl = tk.Label(header, text="", bg=NAVY, fg="#cfd8dc", font=("Segoe UI", 10))
     shop_phone_lbl.pack(side="right", pady=8)
     nav = tk.Frame(sidebar, bg=SIDEBAR)
-    nav.pack(fill="both", expand=True, padx=10, pady=10)
+    nav.pack(fill="both", expand=True, padx=12, pady=12)
     pages = {}
     nav_btns = {}
     content = tk.Frame(main_area, bg=GREY_BG)
@@ -874,25 +874,86 @@ def run_app():
     sidebar_state = {"collapsed": False}
     NAV_ICONS = {"Bill": "🧾", "Saved Items": "📦", "Old Bills": "🗂", "Suppliers": "🚚", "Report": "📊", "Settings": "⚙"}
     brand_lbl = tk.Label(nav, text="▣ Billing App", bg=SIDEBAR, fg="white",
-                         font=("Segoe UI", 16, "bold"), anchor="w")
-    brand_lbl.pack(fill="x", pady=(6, 18), padx=6)
+                         font=("Segoe UI", 15, "bold"), anchor="w")
+    brand_lbl.pack(fill="x", pady=(6, 16), padx=8)
+
+    # Nav items drawn as rounded rectangles on Canvas (Tk buttons cannot
+    # do rounded corners), same approved design as Mandi Khata: thin light
+    # outline, icon left + label, generous padding, selected item filled
+    # lighter blue, Collapse rounded outlined pinned at the bottom.
+    NAV_BORDER = "#7fb0e0"
+    NAV_SELECTED = "#1976d2"
+    NAV_HOVER = "#1256b3"
+
+    class NavItem(tk.Canvas):
+        def __init__(self, parent, icon, label, command, height=46, center=False):
+            super().__init__(parent, bg=NAVY, height=height, highlightthickness=0, bd=0)
+            self.icon, self.label, self.command = icon, label, command
+            self.center = center
+            self.selected = False
+            self.hover = False
+            self.bind("<Configure>", lambda e: self.draw())
+            self.bind("<Button-1>", lambda e: self.command())
+            self.bind("<Enter>", lambda e: self._hover(True))
+            self.bind("<Leave>", lambda e: self._hover(False))
+            self.configure(cursor="hand2")
+
+        def _hover(self, on):
+            self.hover = on
+            self.draw()
+
+        def set_selected(self, on):
+            self.selected = on
+            self.draw()
+
+        def set_label(self, icon, label, center=False):
+            self.icon, self.label, self.center = icon, label, center
+            self.draw()
+
+        def _round_rect(self, x1, y1, x2, y2, r, **kw):
+            pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r,
+                   x2, y2, x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r,
+                   x1, y1 + r, x1, y1]
+            return self.create_polygon(pts, smooth=True, **kw)
+
+        def draw(self):
+            self.delete("all")
+            w, h = self.winfo_width(), self.winfo_height()
+            if w < 10 or h < 10:
+                return
+            fill = NAV_SELECTED if self.selected else (NAV_HOVER if self.hover else NAVY)
+            border = "#a8c8ec" if self.selected else NAV_BORDER
+            self._round_rect(1, 1, w - 2, h - 2, 7, fill=fill, outline=border, width=1)
+            font = ("Segoe UI", 12, "bold")
+            if self.center or not self.label:
+                text = self.icon or self.label
+                self.create_text(w / 2, h / 2, text=text, fill="white", font=font)
+            elif self.icon:
+                self.create_text(16, h / 2, text=self.icon, fill="white",
+                                 font=("Segoe UI", 13), anchor="w")
+                self.create_text(46, h / 2, text=self.label, fill="white",
+                                 font=font, anchor="w")
+            else:
+                self.create_text(w / 2, h / 2, text=self.label, fill="white", font=font)
+
     def toggle_sidebar():
         sidebar_state["collapsed"] = not sidebar_state["collapsed"]
         if sidebar_state["collapsed"]:
-            sidebar.config(width=58)
-            brand_lbl.config(text="▣")
+            sidebar.config(width=64)
+            brand_lbl.config(text="▣", anchor="center")
             for n, b in nav_btns.items():
-                b.config(text=NAV_ICONS[n], anchor="center")
-            toggle_btn.config(text="»")
+                b.set_label(NAV_ICONS[n], "", center=True)
+            lock_btn.set_label("🔒", "", center=True)
+            toggle_btn.set_label("", "»", center=True)
         else:
-            sidebar.config(width=210)
-            brand_lbl.config(text="▣ Billing App")
+            sidebar.config(width=240)
+            brand_lbl.config(text="▣ Billing App", anchor="w")
             for n, b in nav_btns.items():
-                b.config(text=f"{NAV_ICONS[n]}  {n}", anchor="w")
-            toggle_btn.config(text="«  Collapse")
-    toggle_btn = tk.Button(nav, text="«  Collapse", bg=SIDEBAR, fg="white", relief="flat",
-                           font=("Segoe UI", 11, "bold"), anchor="w", command=toggle_sidebar)
-    toggle_btn.pack(side="bottom", fill="x", pady=6)
+                b.set_label(NAV_ICONS[n], n)
+            lock_btn.set_label("🔒", "Lock")
+            toggle_btn.set_label("", "« Collapse")
+    toggle_btn = NavItem(sidebar, "", "« Collapse", toggle_sidebar, height=42)
+    toggle_btn.pack(side="bottom", fill="x", padx=12, pady=(6, 14))
 
     def refresh_header():
         shop_title.config(text=db.get("shop_name", "My Shop"))
@@ -910,22 +971,16 @@ def run_app():
         pages[name].pack(fill="both", expand=True)
         page_title.config(text=name)
         for n, b in nav_btns.items():
-            b.config(bg="#1565c0" if n == name else SIDEBAR, fg="white",
-                     activebackground="#1565c0", activeforeground="white")
+            b.set_selected(n == name)
         refresh_lock_ui()
         refreshers.get(name, lambda: None)()
 
     for name in ["Bill", "Saved Items", "Old Bills", "Suppliers", "Report", "Settings"]:
-        b = tk.Button(nav, text=f"{NAV_ICONS[name]}  {name}", font=("Segoe UI", 12),
-                      bg=SIDEBAR, fg="white", relief="flat", bd=0, anchor="w",
-                      activebackground="#1565c0", activeforeground="white",
-                      command=lambda n=name: show(n))
-        b.pack(fill="x", pady=3, ipady=7, padx=2)
+        b = NavItem(nav, NAV_ICONS[name], name, lambda n=name: show(n), height=46)
+        b.pack(fill="x", pady=3)
         nav_btns[name] = b
         pages[name] = tk.Frame(content, bg=GREY_BG)
-    lock_btn = tk.Button(nav, text="🔒 Lock", font=("Segoe UI", 11, "bold"),
-                         bg=SIDEBAR, fg="white", relief="flat", bd=0, anchor="w",
-                         command=lambda: lock_app())
+    lock_btn = NavItem(nav, "🔒", "Lock", lambda: lock_app(), height=46)
 
     def field(parent, label, width=18):
         f = tk.Frame(parent, bg=GREY_BG)
@@ -1034,6 +1089,22 @@ def run_app():
         sb.pack(side="right", fill="y")
         return t
 
+    # One compact button size on every page: same as Suppliers "+ Add Item".
+    # Sidebar navigation and Login/Activate stay larger; calendar icon excluded.
+    def compact_buttons(parent):
+        for w in parent.winfo_children():
+            if w.winfo_class() == "Button" and str(w.cget("text")) != "📅":
+                w.config(font=("Segoe UI", 8, "bold"))
+                try:
+                    mgr = w.winfo_manager()
+                    if mgr == "pack":
+                        w.pack_configure(ipadx=8, ipady=1)
+                    elif mgr == "grid":
+                        w.grid_configure(ipadx=8, ipady=1)
+                except tk.TclError:
+                    pass
+            compact_buttons(w)
+
     # ---------------- PIN lock (optional, off by default) ----------------
     def pin_locked():
         return db.pin_is_set() and not pin_state["unlocked"]
@@ -1044,7 +1115,7 @@ def run_app():
 
     def refresh_lock_ui():
         if db.pin_is_set() and pin_state["unlocked"]:
-            lock_btn.pack(fill="x", pady=3, ipady=6, padx=2)
+            lock_btn.pack(fill="x", pady=3)
         else:
             lock_btn.pack_forget()
 
@@ -1911,6 +1982,7 @@ def run_app():
         t.bind("<<TreeviewSelect>>", fill_edit)
         tk.Label(win, text="Select a client to edit name/phone. Double-click to see only that client's bills.",
                  font=("Segoe UI", 10)).pack(pady=(0, 10))
+        compact_buttons(win)
         def pick(_e):
             sel = t.selection()
             if sel:
@@ -2292,46 +2364,65 @@ def run_app():
              font=("Segoe UI", 10, "bold")).pack(anchor="w")
     tf_sup = tk.Frame(left, bg=GREY_BG); tf_sup.pack(fill="both", expand=True)
     sup_tree = tree(tf_sup, ["Supplier", "Phone", "Payable (PKR)"], [220, 140, 150], rows=list_rows)
-    tk.Frame(left, bg=GREY_BG, height=26).pack(fill="x", pady=2)
+    # Step 2 heading sits in the bar under the left box (same row as the
+    # ledger buttons on the right), so there is no empty gap above it.
+    step2_bar = tk.Frame(left, bg=GREY_BG, height=26)
+    step2_bar.pack(fill="x", pady=2)
+    step2_bar.pack_propagate(False)
+    tk.Label(step2_bar, text="Step 2: Supplier Bill (stock updates on save)",
+             bg=GREY_BG, fg=NAVY, font=("Segoe UI", 10, "bold"),
+             anchor="w").pack(side="left", fill="y")
     right = tk.Frame(mid, bg=GREY_BG); right.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
-    sup_bal_lbl = tk.Label(right, text="Select a supplier", bg=GREY_BG, fg=NAVY,
-                           font=("Segoe UI", 10, "bold"), anchor="w")
-    sup_bal_lbl.pack(fill="x")
+    # Blank heading spacer (same height as "Suppliers" on the left) so
+    # both boxes stay equal; Total Payable sits below the ledger instead.
+    tk.Label(right, text="", bg=GREY_BG,
+             font=("Segoe UI", 10, "bold")).pack(fill="x")
     tf_led = tk.Frame(right, bg=GREY_BG); tf_led.pack(fill="both", expand=True)
     sup_ledger_tree = tree(tf_led, ["Date", "Detail", "Amount (PKR)", "Balance (PKR)"],
                            [95, 190, 105, 105], rows=list_rows)
     led_btns = tk.Frame(right, bg=GREY_BG, height=26); led_btns.pack(fill="x", pady=2)
     led_btns.pack_propagate(False)
+    sup_bal_lbl = tk.Label(led_btns, text="Select a supplier", bg=GREY_BG, fg=NAVY,
+                           font=("Segoe UI", 10, "bold"), anchor="w")
+    sup_bal_lbl.pack(side="left", fill="y")
     sup_wa_led_btn = tk.Button(led_btns, text="WhatsApp Ledger", bg="#1FA855", fg="white",
                                font=("Segoe UI", 8, "bold"))
     sup_wa_led_btn.pack(side="right", padx=(3, 0), ipady=1, ipadx=8)
     sup_pdf_btn = tk.Button(led_btns, text="Open Bill PDF", bg=NAVY, fg="white",
                             font=("Segoe UI", 8, "bold"))
     sup_pdf_btn.pack(side="right", padx=3, ipady=1, ipadx=8)
-    # Step 2: supplier bill
-    tk.Label(sup_page, text="Step 2: Supplier Bill (stock updates on save)", bg=GREY_BG, fg=NAVY,
-             font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(2, 0))
+    # Step 2 fields follow immediately (heading is in the bar above).
     row = tk.Frame(sup_page, bg=GREY_BG); row.pack(fill="x")
-    f, sup_bill_no = field(row, "Supplier Bill No", 14); f.pack(side="left", padx=3)
-    f, sup_bill_date = date_field(row, "Bill Date", value=date.today().strftime("%d-%m-%Y")); f.pack(side="left", padx=3)
-    f, sup_item = field(row, "Item Name", 34); f.pack(side="left", padx=3)
-    f, sup_qty = field(row, "Qty", 11); f.pack(side="left", padx=3)
-    f, sup_price = field(row, "Purchase Price (PKR)", 18); f.pack(side="left", padx=3)
+    # Fields share the full row width (Item Name narrower than before), so
+    # "+ Add Item" sits immediately beside Unit with no empty gap.
+    for _col, _weight in enumerate((2, 2, 4, 2, 3, 2, 0)):
+        row.columnconfigure(_col, weight=_weight)
+    f, sup_bill_no = field(row, "Supplier Bill No", 14); f.grid(row=0, column=0, sticky="ew", padx=3)
+    f, sup_bill_date = date_field(row, "Bill Date", value=date.today().strftime("%d-%m-%Y"))
+    f.grid(row=0, column=1, sticky="ew", padx=3)
+    sup_bill_date.pack_configure(fill="x", expand=True)
+    f, sup_item = field(row, "Item Name", 26); f.grid(row=0, column=2, sticky="ew", padx=3)
+    f, sup_qty = field(row, "Qty", 11); f.grid(row=0, column=3, sticky="ew", padx=3)
+    f, sup_price = field(row, "Purchase Price (PKR)", 18); f.grid(row=0, column=4, sticky="ew", padx=3)
     f = tk.Frame(row, bg=GREY_BG)
     tk.Label(f, text="Unit", bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack(anchor="w")
     sup_unit = ttk.Combobox(f, values=["Pcs", "Kg", "Gram", "Mann", "Litre", "Dozen"],
                             state="readonly", font=("Segoe UI", 10), width=9)
-    sup_unit.set("Pcs"); sup_unit.pack(ipady=3)
-    f.pack(side="left", padx=3)
+    sup_unit.set("Pcs"); sup_unit.pack(fill="x", ipady=3)
+    f.grid(row=0, column=5, sticky="ew", padx=3)
     sup_add_btn = tk.Button(row, text="+ Add Item", bg=NAVY, fg="white",
                             font=("Segoe UI", 8, "bold"))
-    sup_add_btn.pack(side="right", padx=(6, 3), pady=(18, 0), ipady=1, ipadx=8)
+    sup_add_btn.grid(row=0, column=6, padx=(6, 3), pady=(18, 0), ipady=1, ipadx=8)
     tf_sitems = tk.Frame(sup_page, bg=GREY_BG); tf_sitems.pack(fill="both", expand=True, pady=2)
     sup_items_tree = tree(tf_sitems, ["Item Name", "Qty", "Unit", "Purchase Price (PKR)", "Total (PKR)"],
                           [420, 120, 100, 190, 170], rows=4)
-    # Bottom area: Step 3 payment on the left, bill total + save buttons on the right
+    # Bottom area: Step 3 payment on the left; Bill Total sits in the
+    # empty space above the save buttons on the right.
     bottom = tk.Frame(sup_page, bg=GREY_BG); bottom.pack(fill="x", pady=(6, 0))
-    step3_box = tk.Frame(bottom, bg=GREY_BG); step3_box.pack(side="left", anchor="n")
+    bottom.columnconfigure(0, weight=1)
+    bottom.columnconfigure(1, weight=0)
+    step3_box = tk.Frame(bottom, bg=GREY_BG)
+    step3_box.grid(row=0, column=0, rowspan=2, sticky="nw")
     tk.Label(step3_box, text="Step 3: Payment (any time, any amount)", bg=GREY_BG, fg=NAVY,
              font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(2, 0))
     pay_row = tk.Frame(step3_box, bg=GREY_BG); pay_row.pack(fill="x")
@@ -2346,10 +2437,11 @@ def run_app():
     sup_pay_btn = tk.Button(pay_row, text="Add Payment", bg=GREEN, fg="white",
                             font=("Segoe UI", 10, "bold"))
     sup_pay_btn.pack(side="left", padx=6, pady=(18, 0), ipady=4, ipadx=14)
-    bill_btns = tk.Frame(bottom, bg=GREY_BG); bill_btns.pack(side="right", anchor="s", pady=(18, 0))
-    sup_total_lbl = tk.Label(bill_btns, text="Bill Total: 0 PKR", bg=GREY_BG, fg=NAVY,
-                             font=("Segoe UI", 11, "bold"), anchor="w")
-    sup_total_lbl.pack(side="left", padx=4)
+    sup_total_lbl = tk.Label(bottom, text="Bill Total: 0 PKR", bg=GREY_BG, fg=NAVY,
+                             font=("Segoe UI", 11, "bold"), anchor="e")
+    sup_total_lbl.grid(row=0, column=1, sticky="e", padx=4, pady=(2, 4))
+    bill_btns = tk.Frame(bottom, bg=GREY_BG)
+    bill_btns.grid(row=1, column=1, sticky="e")
     sup_save_bill_btn = tk.Button(bill_btns, text="Save Supplier Bill", bg=NAVY, fg="white",
                                   font=("Segoe UI", 10, "bold"))
     sup_save_bill_btn.pack(side="left", padx=3, ipady=4, ipadx=12)
@@ -2609,9 +2701,9 @@ def run_app():
             _w.config(bg=NAVY, fg="white")
         shop_phone_lbl.config(bg=NAVY, fg="#cfd8dc")
         header.config(bg=NAVY); sidebar.config(bg=NAVY); nav.config(bg=NAVY)
-        brand_lbl.config(bg=NAVY, fg="white"); toggle_btn.config(bg=NAVY, fg="white")
+        brand_lbl.config(bg=NAVY, fg="white"); toggle_btn.draw(); lock_btn.draw()
         for _n, _b in nav_btns.items():
-            _b.config(bg="#1565c0" if _n == current_page["name"] else NAVY, fg="white")
+            _b.set_selected(_n == current_page["name"])
         try:
             old_tree.tag_configure("due", foreground="white" if dark else "black")
         except Exception:
@@ -2716,6 +2808,8 @@ def run_app():
              fg="#666666", font=("Segoe UI", 10)).pack(pady=(10, 22))
     act_key.bind("<Return>", try_activate)
 
+    for _page in pages.values():
+        compact_buttons(_page)
     refreshers = {"Bill": refresh_bill, "Saved Items": refresh_items, "Old Bills": refresh_old,
                   "Suppliers": refresh_suppliers, "Report": refresh_report, "Settings": refresh_settings}
     refresh_header()
