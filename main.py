@@ -444,9 +444,16 @@ class DB:
         name = str(name or "").strip()
         if not name:
             raise ValueError("Write supplier name first.")
+        phone = str(phone or "").strip()
+        existing = self.conn.execute(
+            "SELECT id FROM suppliers WHERE name=? COLLATE NOCASE AND phone=?",
+            (name, phone)).fetchone()
+        if existing:  # same supplier saved again: update, never duplicate
+            self.update_supplier(existing["id"], name, phone, address, cycle)
+            return existing["id"]
         cur = self.conn.execute(
             "INSERT INTO suppliers(name,phone,address,cycle) VALUES(?,?,?,?)",
-            (name, str(phone or "").strip(), str(address or "").strip(), cycle))
+            (name, phone, str(address or "").strip(), cycle))
         self.conn.commit()
         return cur.lastrowid
 
@@ -2258,11 +2265,8 @@ def run_app():
     # ---------------- Suppliers page ----------------
     sup_page = pages["Suppliers"]
     sup_state = {"sid": None, "items": []}
-    # Reserve Step 3 space at the bottom first so it can never be cut off,
-    # whatever the screen height / Windows scaling.
-    step3_box = tk.Frame(sup_page, bg=GREY_BG)
-    step3_box.pack(side="bottom", fill="x")
-    list_rows = 3  # short lists: Step 3 must stay on screen at Windows scaling
+    # Lists expand to fill the page; Step 3 sits directly below Step 2.
+    list_rows = 6
     # Step 1: supplier details + Save beside the fields
     tk.Label(sup_page, text="Step 1: Supplier", bg=GREY_BG, fg=NAVY,
              font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 2))
@@ -2273,36 +2277,46 @@ def run_app():
     sup_save_btn = tk.Button(row, text="Save Supplier", bg=NAVY, fg="white",
                              font=("Segoe UI", 10, "bold"))
     sup_save_btn.pack(side="left", padx=6, pady=(18, 0), ipady=4, ipadx=14)
+    f, sup_search = field(row, "Search Supplier", 28); f.pack(side="left", padx=(18, 3))
     sup_msg = tk.Label(row, text="", bg=GREY_BG, fg=RED, font=("Segoe UI", 9, "bold"), anchor="w")
     sup_msg.pack(side="left", padx=8, pady=(18, 0))
-    mid = tk.Frame(sup_page, bg=GREY_BG); mid.pack(fill="x", pady=1)
-    left = tk.Frame(mid, bg=GREY_BG); left.pack(side="left", fill="both", expand=True, padx=(0, 4))
-    f, sup_search = field(left, "Search Supplier", 28); f.pack(anchor="w", padx=3)
-    tf_sup = tk.Frame(left, bg=GREY_BG); tf_sup.pack(fill="x")
+    # Two boxes EQUAL size: grid uniform columns, same heading height,
+    # same list rows, and a spacer under the left box matching the
+    # button row under the right box.
+    mid = tk.Frame(sup_page, bg=GREY_BG); mid.pack(fill="both", expand=True, pady=1)
+    mid.columnconfigure(0, weight=1, uniform="supboxes")
+    mid.columnconfigure(1, weight=1, uniform="supboxes")
+    mid.rowconfigure(0, weight=1)
+    left = tk.Frame(mid, bg=GREY_BG); left.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+    tk.Label(left, text="Suppliers", bg=GREY_BG, fg=NAVY,
+             font=("Segoe UI", 10, "bold")).pack(anchor="w")
+    tf_sup = tk.Frame(left, bg=GREY_BG); tf_sup.pack(fill="both", expand=True)
     sup_tree = tree(tf_sup, ["Supplier", "Phone", "Payable (PKR)"], [220, 140, 150], rows=list_rows)
-    right = tk.Frame(mid, bg=GREY_BG); right.pack(side="left", fill="both", expand=True, padx=(4, 0))
+    tk.Frame(left, bg=GREY_BG, height=26).pack(fill="x", pady=2)
+    right = tk.Frame(mid, bg=GREY_BG); right.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
     sup_bal_lbl = tk.Label(right, text="Select a supplier", bg=GREY_BG, fg=NAVY,
-                           font=("Segoe UI", 12, "bold"), anchor="w")
+                           font=("Segoe UI", 10, "bold"), anchor="w")
     sup_bal_lbl.pack(fill="x")
-    tf_led = tk.Frame(right, bg=GREY_BG); tf_led.pack(fill="x")
+    tf_led = tk.Frame(right, bg=GREY_BG); tf_led.pack(fill="both", expand=True)
     sup_ledger_tree = tree(tf_led, ["Date", "Detail", "Amount (PKR)", "Balance (PKR)"],
                            [95, 190, 105, 105], rows=list_rows)
-    led_btns = tk.Frame(right, bg=GREY_BG); led_btns.pack(fill="x", pady=2)
-    sup_pdf_btn = tk.Button(led_btns, text="Open Bill PDF", bg=NAVY, fg="white",
-                            font=("Segoe UI", 9, "bold"))
-    sup_pdf_btn.pack(side="left", padx=3, ipady=2, ipadx=8)
+    led_btns = tk.Frame(right, bg=GREY_BG, height=26); led_btns.pack(fill="x", pady=2)
+    led_btns.pack_propagate(False)
     sup_wa_led_btn = tk.Button(led_btns, text="WhatsApp Ledger", bg="#1FA855", fg="white",
-                               font=("Segoe UI", 9, "bold"))
-    sup_wa_led_btn.pack(side="left", padx=3, ipady=2, ipadx=8)
+                               font=("Segoe UI", 8, "bold"))
+    sup_wa_led_btn.pack(side="right", padx=(3, 0), ipady=1, ipadx=8)
+    sup_pdf_btn = tk.Button(led_btns, text="Open Bill PDF", bg=NAVY, fg="white",
+                            font=("Segoe UI", 8, "bold"))
+    sup_pdf_btn.pack(side="right", padx=3, ipady=1, ipadx=8)
     # Step 2: supplier bill
     tk.Label(sup_page, text="Step 2: Supplier Bill (stock updates on save)", bg=GREY_BG, fg=NAVY,
              font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(2, 0))
     row = tk.Frame(sup_page, bg=GREY_BG); row.pack(fill="x")
     f, sup_bill_no = field(row, "Supplier Bill No", 14); f.pack(side="left", padx=3)
     f, sup_bill_date = date_field(row, "Bill Date", value=date.today().strftime("%d-%m-%Y")); f.pack(side="left", padx=3)
-    f, sup_item = field(row, "Item Name", 26); f.pack(side="left", padx=3)
-    f, sup_qty = field(row, "Qty", 9); f.pack(side="left", padx=3)
-    f, sup_price = field(row, "Purchase Price (PKR)", 15); f.pack(side="left", padx=3)
+    f, sup_item = field(row, "Item Name", 34); f.pack(side="left", padx=3)
+    f, sup_qty = field(row, "Qty", 11); f.pack(side="left", padx=3)
+    f, sup_price = field(row, "Purchase Price (PKR)", 18); f.pack(side="left", padx=3)
     f = tk.Frame(row, bg=GREY_BG)
     tk.Label(f, text="Unit", bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack(anchor="w")
     sup_unit = ttk.Combobox(f, values=["Pcs", "Kg", "Gram", "Mann", "Litre", "Dozen"],
@@ -2310,22 +2324,14 @@ def run_app():
     sup_unit.set("Pcs"); sup_unit.pack(ipady=3)
     f.pack(side="left", padx=3)
     sup_add_btn = tk.Button(row, text="+ Add Item", bg=NAVY, fg="white",
-                            font=("Segoe UI", 10, "bold"))
-    sup_add_btn.pack(side="left", padx=6, pady=(18, 0), ipady=4, ipadx=12)
-    tf_sitems = tk.Frame(sup_page, bg=GREY_BG); tf_sitems.pack(fill="x", pady=2)
+                            font=("Segoe UI", 8, "bold"))
+    sup_add_btn.pack(side="right", padx=(6, 3), pady=(18, 0), ipady=1, ipadx=8)
+    tf_sitems = tk.Frame(sup_page, bg=GREY_BG); tf_sitems.pack(fill="both", expand=True, pady=2)
     sup_items_tree = tree(tf_sitems, ["Item Name", "Qty", "Unit", "Purchase Price (PKR)", "Total (PKR)"],
-                          [420, 120, 100, 190, 170], rows=2)
-    bill_btns = tk.Frame(sup_page, bg=GREY_BG); bill_btns.pack(fill="x")
-    sup_total_lbl = tk.Label(bill_btns, text="Bill Total: 0 PKR", bg=GREY_BG, fg=NAVY,
-                             font=("Segoe UI", 11, "bold"), anchor="w")
-    sup_total_lbl.pack(side="left", padx=4)
-    sup_save_bill_btn = tk.Button(bill_btns, text="Save Supplier Bill", bg=NAVY, fg="white",
-                                  font=("Segoe UI", 10, "bold"))
-    sup_save_bill_btn.pack(side="left", padx=3, ipady=4, ipadx=12)
-    sup_save_wa_btn = tk.Button(bill_btns, text="Save Bill + WhatsApp", bg="#1FA855", fg="white",
-                                font=("Segoe UI", 10, "bold"))
-    sup_save_wa_btn.pack(side="left", padx=3, ipady=4, ipadx=12)
-    # Step 3: payment, any time, any amount
+                          [420, 120, 100, 190, 170], rows=4)
+    # Bottom area: Step 3 payment on the left, bill total + save buttons on the right
+    bottom = tk.Frame(sup_page, bg=GREY_BG); bottom.pack(fill="x", pady=(6, 0))
+    step3_box = tk.Frame(bottom, bg=GREY_BG); step3_box.pack(side="left", anchor="n")
     tk.Label(step3_box, text="Step 3: Payment (any time, any amount)", bg=GREY_BG, fg=NAVY,
              font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(2, 0))
     pay_row = tk.Frame(step3_box, bg=GREY_BG); pay_row.pack(fill="x")
@@ -2340,6 +2346,16 @@ def run_app():
     sup_pay_btn = tk.Button(pay_row, text="Add Payment", bg=GREEN, fg="white",
                             font=("Segoe UI", 10, "bold"))
     sup_pay_btn.pack(side="left", padx=6, pady=(18, 0), ipady=4, ipadx=14)
+    bill_btns = tk.Frame(bottom, bg=GREY_BG); bill_btns.pack(side="right", anchor="s", pady=(18, 0))
+    sup_total_lbl = tk.Label(bill_btns, text="Bill Total: 0 PKR", bg=GREY_BG, fg=NAVY,
+                             font=("Segoe UI", 11, "bold"), anchor="w")
+    sup_total_lbl.pack(side="left", padx=4)
+    sup_save_bill_btn = tk.Button(bill_btns, text="Save Supplier Bill", bg=NAVY, fg="white",
+                                  font=("Segoe UI", 10, "bold"))
+    sup_save_bill_btn.pack(side="left", padx=3, ipady=4, ipadx=12)
+    sup_save_wa_btn = tk.Button(bill_btns, text="Save Bill + WhatsApp", bg="#1FA855", fg="white",
+                                font=("Segoe UI", 10, "bold"))
+    sup_save_wa_btn.pack(side="left", padx=3, ipady=4, ipadx=12)
 
     def sup_selected_id():
         sel = sup_tree.selection()
