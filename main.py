@@ -58,6 +58,25 @@ def compute_totals(items, discount=0, previous=0, paid=0):
     return subtotal, grand, balance
 
 
+def suggestion_matches(values, typed, limit=8):
+    """Suggestions while typing: exact match first, then names starting
+    with the typed text, then names containing it. An exact match must
+    stay visible (typing 'pen' must not hide 'pen' and leave 'pencil')."""
+    t = str(typed or "").strip().lower()
+    if not t:
+        return []
+    exact, prefix, contains = [], [], []
+    for v in values:
+        low = str(v).lower()
+        if low == t:
+            exact.append(v)
+        elif low.startswith(t):
+            prefix.append(v)
+        elif t in low:
+            contains.append(v)
+    return (exact + prefix + contains)[:limit]
+
+
 def normalize_barcode(code):
     """Scanners type the code then Enter. Keep it as one clean token."""
     return "".join(str(code or "").split()).strip()
@@ -530,9 +549,10 @@ class DB:
             raise ValueError("Write payment amount first.")
         if not self.supplier(supplier_id):
             raise ValueError("Select a supplier first.")
+        method = "Online" if str(method or "Cash").strip().lower() in ("bank", "online") else "Cash"
         cur = self.conn.execute(
             "INSERT INTO supplier_payments(supplier_id,pay_date,amount,method) VALUES(?,?,?,?)",
-            (supplier_id, pay_date, num(amount), method or "Cash"))
+            (supplier_id, pay_date, num(amount), method))
         self.conn.commit()
         return cur.lastrowid
 
@@ -541,12 +561,12 @@ class DB:
         for b in self.conn.execute(
                 "SELECT * FROM supplier_bills WHERE supplier_id=?", (supplier_id,)):
             rows.append({"date": b["bill_date"], "kind": "Bill", "id": b["id"],
-                         "detail": f"Bill {b['bill_no'] or b['id']} - Maal Liya",
+                         "detail": f"Bill {b['bill_no'] or b['id']} - Goods Received",
                          "amount": float(b["total"]), "pdf_path": b["pdf_path"] or ""})
         for pm in self.conn.execute(
                 "SELECT * FROM supplier_payments WHERE supplier_id=?", (supplier_id,)):
             rows.append({"date": pm["pay_date"], "kind": "Payment", "id": pm["id"],
-                         "detail": f"Payment Diya ({pm['method']})",
+                         "detail": "Payment Paid (%s)" % ("Online" if str(pm["method"] or "Cash").strip().lower() in ("bank", "online") else "Cash"),
                          "amount": -float(pm["amount"]), "pdf_path": ""})
         rows.sort(key=lambda r: (parse_date(r["date"]) or date.min, r["kind"] == "Payment", r["id"]))
         bal = 0.0
@@ -1450,8 +1470,7 @@ def run_app():
             typed = entry.get().strip().lower()
             if not typed:
                 hide(); return
-            matches = [v for v in get_values() if typed in v.lower()
-                       and v.lower() != typed][:8]
+            matches = suggestion_matches(get_values(), typed)
             if not matches:
                 hide(); return
             if box["win"] is None:
@@ -1667,6 +1686,10 @@ def run_app():
     s_sale_frame.pack(side="left", expand=True, fill="x", padx=3)
     row = tk.Frame(items_page, bg=GREY_BG); row.pack(fill="x", pady=4)
     f, s_search = field(row, "Search Item / Barcode"); f.pack(side="left", expand=True, fill="x", padx=3)
+    s_search_btn = tk.Button(row, text="Search", bg=NAVY, fg="white",
+                             font=("Segoe UI", 8, "bold"),
+                             command=lambda: refresh_items())
+    s_search_btn.pack(side="left", padx=3, pady=(18, 0), ipady=1, ipadx=8)
     item_status_lbl = tk.Label(items_page, text="", bg=GREY_BG, fg=RED,
                                font=("Segoe UI", 10, "bold"), anchor="w")
     item_status_lbl.pack(fill="x", padx=4)
@@ -1820,6 +1843,7 @@ def run_app():
     tk.Button(row, text="Update Selected Item", font=("Segoe UI", 12),
               command=lambda: save_item(True)).pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=10)
     s_search.bind("<KeyRelease>", lambda _e: refresh_items())
+    s_search.bind("<Return>", lambda _e: refresh_items())
     s_barcode.bind("<Return>", scan_into_saved)
     for e in (s_name, s_stock, s_purchase, s_sale):
         e.bind("<Return>", lambda _e: save_item(False))
@@ -1844,6 +1868,10 @@ def run_app():
     f, o_billno = field(row, "Bill Number"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, o_from = date_field(row, "From Date"); f.pack(side="left", padx=3)
     f, o_to = date_field(row, "To Date"); f.pack(side="left", padx=3)
+    o_search_btn = tk.Button(row, text="Search", bg=NAVY, fg="white",
+                             font=("Segoe UI", 8, "bold"),
+                             command=lambda: refresh_old())
+    o_search_btn.pack(side="left", padx=3, pady=(18, 0), ipady=1, ipadx=8)
     tf_old = tk.Frame(old_page, bg=GREY_BG); tf_old.pack(fill="both", expand=True, pady=8)
     old_tree = tree(tf_old, ["Bill No", "Date", "Client ID", "Client Name", "Phone", "Grand Total", "Paid", "Balance"],
                     [150, 130, 110, 240, 180, 160, 140, 140])
@@ -1871,7 +1899,9 @@ def run_app():
         pending_lbl.config(text=f"Total pending: {money(total_pending)} PKR")
 
     o_search.bind("<KeyRelease>", lambda _e: refresh_old())
+    o_search.bind("<Return>", lambda _e: refresh_old())
     o_billno.bind("<KeyRelease>", lambda _e: refresh_old())
+    o_billno.bind("<Return>", lambda _e: refresh_old())
     o_from.bind("<KeyRelease>", lambda _e: refresh_old())
     o_to.bind("<KeyRelease>", lambda _e: refresh_old())
 
@@ -2340,7 +2370,7 @@ def run_app():
     # Lists expand to fill the page; Step 3 sits directly below Step 2.
     list_rows = 6
     # Step 1: supplier details + Save beside the fields
-    tk.Label(sup_page, text="Step 1: Supplier", bg=GREY_BG, fg=NAVY,
+    tk.Label(sup_page, text="Step 1: Supplier  —  add new, or select from the list below", bg=GREY_BG, fg=NAVY,
              font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 2))
     row = tk.Frame(sup_page, bg=GREY_BG); row.pack(fill="x")
     f, sup_name = field(row, "Supplier Name", 28); f.pack(side="left", padx=3)
@@ -2349,7 +2379,10 @@ def run_app():
     sup_save_btn = tk.Button(row, text="Save Supplier", bg=NAVY, fg="white",
                              font=("Segoe UI", 10, "bold"))
     sup_save_btn.pack(side="left", padx=6, pady=(18, 0), ipady=4, ipadx=14)
-    f, sup_search = field(row, "Search Supplier", 28); f.pack(side="left", padx=(18, 3))
+    f, sup_search = field(row, "Search Supplier", 20); f.pack(side="left", padx=(18, 3))
+    sup_search_btn = tk.Button(row, text="Search", bg=NAVY, fg="white",
+                               font=("Segoe UI", 8, "bold"))
+    sup_search_btn.pack(side="left", padx=3, pady=(18, 0), ipady=1, ipadx=8)
     sup_msg = tk.Label(row, text="", bg=GREY_BG, fg=RED, font=("Segoe UI", 9, "bold"), anchor="w")
     sup_msg.pack(side="left", padx=8, pady=(18, 0))
     # Two boxes EQUAL size: grid uniform columns, same heading height,
@@ -2369,7 +2402,7 @@ def run_app():
     step2_bar = tk.Frame(left, bg=GREY_BG, height=26)
     step2_bar.pack(fill="x", pady=2)
     step2_bar.pack_propagate(False)
-    tk.Label(step2_bar, text="Step 2: Supplier Bill (stock updates on save)",
+    tk.Label(step2_bar, text="Step 2: Supplier Bill  —  stock updates on save",
              bg=GREY_BG, fg=NAVY, font=("Segoe UI", 10, "bold"),
              anchor="w").pack(side="left", fill="y")
     right = tk.Frame(mid, bg=GREY_BG); right.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
@@ -2423,14 +2456,14 @@ def run_app():
     bottom.columnconfigure(1, weight=0)
     step3_box = tk.Frame(bottom, bg=GREY_BG)
     step3_box.grid(row=0, column=0, rowspan=2, sticky="nw")
-    tk.Label(step3_box, text="Step 3: Payment (any time, any amount)", bg=GREY_BG, fg=NAVY,
+    tk.Label(step3_box, text="Step 3: Pay Supplier  —  any time, any amount", bg=GREY_BG, fg=NAVY,
              font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(2, 0))
     pay_row = tk.Frame(step3_box, bg=GREY_BG); pay_row.pack(fill="x")
     f, sup_pay_amt = field(pay_row, "Payment Amount (PKR)", 17); f.pack(side="left", padx=3)
     f, sup_pay_date = date_field(pay_row, "Payment Date", value=date.today().strftime("%d-%m-%Y")); f.pack(side="left", padx=3)
     f = tk.Frame(pay_row, bg=GREY_BG)
-    tk.Label(f, text="Method", bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack(anchor="w")
-    sup_pay_method = ttk.Combobox(f, values=["Cash", "Bank"], state="readonly",
+    tk.Label(f, text="Payment Method", bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack(anchor="w")
+    sup_pay_method = ttk.Combobox(f, values=["Cash", "Online"], state="readonly",
                                   font=("Segoe UI", 10), width=11)
     sup_pay_method.set("Cash"); sup_pay_method.pack(ipady=3)
     f.pack(side="left", padx=3)
@@ -2479,7 +2512,7 @@ def run_app():
             return
         sup = db.supplier(sid)
         bal = db.supplier_balance(sid)
-        sup_bal_lbl.config(text=f"{sup['name']} - Total Payable: {money(bal)} PKR",
+        sup_bal_lbl.config(text=f"Total Payable: {money(bal)} PKR",
                            fg=RED if bal > 0 else NAVY)
         for r in db.supplier_ledger(sid):
             sup_ledger_tree.insert("", "end", iid=f"{r['kind']}-{r['id']}",
@@ -2628,7 +2661,11 @@ def run_app():
     sup_pay_btn.config(command=add_supplier_payment_ui)
     sup_pdf_btn.config(command=open_supplier_pdf)
     sup_wa_led_btn.config(command=whatsapp_supplier_ledger)
+    # Search button + live typing + Enter all filter the list;
+    # empty search box + Search shows all suppliers again.
+    sup_search_btn.config(command=refresh_suppliers)
     sup_search.bind("<KeyRelease>", lambda _e: refresh_suppliers())
+    sup_search.bind("<Return>", lambda _e: refresh_suppliers())
 
 
     # ---------------- Theme (White / Dark) ----------------
