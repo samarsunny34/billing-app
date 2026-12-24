@@ -24,7 +24,8 @@ def test_pdf():
                  {"bill_no":"BILL-1","bill_date":"13 Dec 2026","client":"Ahmed","phone":"0300",
                   "subtotal":240,"discount":0,"previous":0,"grand":240,"paid":240,"balance":0},
                  [{"name":"Sugar","qty":2,"price":120}])
-        assert open(p,"rb").read(4)==b"%PDF"
+        with open(p,"rb") as fh:
+            assert fh.read(4)==b"%PDF"
 
 def test_same_name_different_phone_are_separate_clients():
     with tempfile.TemporaryDirectory() as d:
@@ -121,7 +122,11 @@ def test_report_total_profit_unaffected_by_saved_items_column_removal():
     rows=[{"name":"Sugar","qty":2,"price":120,"purchase":100},
           {"name":"Tea","qty":1,"price":450,"purchase":380}]
     assert report_profit(rows)==110
-    src=open(os.path.join(os.path.dirname(__file__),"main.py")).read()
+    # encoding must be explicit: main.py is UTF-8 (emoji/symbols), and
+    # Windows Python defaults to cp1252, which cannot decode it.
+    with open(os.path.join(os.path.dirname(__file__),"main.py"),
+              encoding="utf-8") as fh:
+        src=fh.read()
     assert "Profit / Item" not in src and "show_profit" not in src
     assert "Total Profit" in src  # dashboard/report keeps total profit
 
