@@ -2006,6 +2006,25 @@ def parse_date(s):
     return None
 
 
+def remove_supplier_item(items, index):
+    """Remove one not-yet-saved supplier bill item (the ✕ click).
+    Returns the new bill total. Out-of-range index changes nothing."""
+    if 0 <= index < len(items):
+        del items[index]
+    return sum(num(i["qty"]) * num(i["purchase"]) for i in items)
+
+
+def supplier_enter_action(field_name, has_suggestion=False):
+    """Enter key on Suppliers Step 2 fields: Item Name picks the first
+    suggestion; Qty / Purchase / Sale / Unit add the item (same as
+    pressing + Add Item)."""
+    if field_name == "item":
+        return "pick" if has_suggestion else "add"
+    if field_name in ("qty", "purchase", "sale", "unit"):
+        return "add"
+    return "none"
+
+
 def supplier_bill_text(shop_name, supplier, bill_no, bill_date, items, previous, total):
     lines = [f"Hello {supplier['name']},",
              f"*{shop_name}* - Supplier Bill {bill_no} ({bill_date})",
@@ -2973,7 +2992,6 @@ def run_app():
     saved_lock_msg.pack(side="left", padx=6)
     saved_pin_e.bind("<Return>", lambda _e: (try_unlock(saved_pin_e.get(), saved_lock_msg),
                                              saved_pin_e.delete(0, "end")))
-    alert_lbl = tk.Label(items_page, text="", bg="#ffebee", fg=RED, font=("Segoe UI", 11, "bold"), anchor="w")
     tf_items = tk.Frame(items_page, bg=GREY_BG); tf_items.pack(fill="both", expand=True)
     items_tree = None
 
@@ -3000,21 +3018,13 @@ def run_app():
         items_tree.tag_configure("low", background="#ffebee", foreground=RED)
         rows = db.search_items(s_search.get())
         threshold = num(db.get("low_stock", "20"))
-        low = []
         for r in rows:
             vals = [r["name"], r["barcode"] or "", money(r["stock"]), r["unit"] or "Pcs"]
             if purchase_visible():
                 vals.append(money(r["purchase"]))
             vals.append(money(r["sale"]))
             is_low = r["stock"] <= threshold
-            if is_low:
-                low.append(f"{r['name']} ({money(r['stock'])} left)")
             items_tree.insert("", "end", iid=str(r["id"]), values=vals, tags=("low",) if is_low else ())
-        if low:
-            alert_lbl.config(text="Low Stock Alert:  " + "   ·   ".join(low))
-            alert_lbl.pack(fill="x", pady=(0, 6), before=tf_items)
-        else:
-            alert_lbl.pack_forget()
         items_tree.bind("<<TreeviewSelect>>", load_selected_item)
         items_tree.bind("<Delete>", lambda _e: delete_item())
 
@@ -4246,9 +4256,18 @@ def run_app():
     step2_bar = tk.Frame(left, bg=GREY_BG, height=26)
     step2_bar.pack(fill="x", pady=2)
     step2_bar.pack_propagate(False)
-    tk.Label(step2_bar, text="Step 2: Supplier Bill  —  stock updates on save",
+    tk.Label(step2_bar, text="Step 2: Supplier Bill",
              bg=GREY_BG, fg=NAVY, font=("Segoe UI", 10, "bold"),
              anchor="w").pack(side="left", fill="y")
+    # Save buttons live in this Step 2 heading row (same row as the
+    # ledger Edit/Delete buttons on the right). The bar height is the
+    # same 26px as before, so no box/table height changes.
+    sup_save_wa_btn = tk.Button(step2_bar, text="Save Bill + WhatsApp", bg="#1FA855", fg="white",
+                                font=("Segoe UI", 8, "bold"))
+    sup_save_wa_btn.pack(side="right", padx=(3, 0), ipady=1, ipadx=8)
+    sup_save_bill_btn = tk.Button(step2_bar, text="Save Supplier Bill", bg=NAVY, fg="white",
+                                  font=("Segoe UI", 8, "bold"))
+    sup_save_bill_btn.pack(side="right", padx=3, ipady=1, ipadx=8)
     right = tk.Frame(mid, bg=GREY_BG); right.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
     # Blank heading spacer (same height as "Suppliers" on the left) so
     # both boxes stay equal; Total Payable sits below the ledger instead.
@@ -4326,8 +4345,8 @@ def run_app():
     sup_add_btn.grid(row=0, column=7, padx=(6, 3), pady=(18, 0), ipady=1, ipadx=8)
     tf_sitems = tk.Frame(sup_page, bg=GREY_BG); tf_sitems.pack(fill="both", expand=True, pady=2)
     sup_items_tree = tree(tf_sitems, ["Item Name", "Qty", "Unit", "Purchase Price (PKR)",
-                                      "Sale Price (PKR)", "Total (PKR)"],
-                          [360, 110, 90, 180, 160, 160], rows=4)
+                                      "Sale Price (PKR)", "Total (PKR)", "✕"],
+                          [310, 110, 90, 180, 160, 160, 50], rows=4)
     # Bottom area: Step 3 payment on the left; Bill Total sits in the
     # empty space above the save buttons on the right.
     bottom = tk.Frame(sup_page, bg=GREY_BG); bottom.pack(fill="x", pady=(6, 0))
@@ -4352,14 +4371,13 @@ def run_app():
     sup_total_lbl = tk.Label(bottom, text="Bill Total: 0 PKR", bg=GREY_BG, fg=NAVY,
                              font=("Segoe UI", 11, "bold"), anchor="e")
     sup_total_lbl.grid(row=0, column=1, sticky="e", padx=4, pady=(2, 4))
-    bill_btns = tk.Frame(bottom, bg=GREY_BG)
-    bill_btns.grid(row=1, column=1, sticky="e")
-    sup_save_bill_btn = tk.Button(bill_btns, text="Save Supplier Bill", bg=NAVY, fg="white",
-                                  font=("Segoe UI", 10, "bold"))
-    sup_save_bill_btn.pack(side="left", padx=3, ipady=4, ipadx=12)
-    sup_save_wa_btn = tk.Button(bill_btns, text="Save Bill + WhatsApp", bg="#1FA855", fg="white",
-                                font=("Segoe UI", 10, "bold"))
-    sup_save_wa_btn.pack(side="left", padx=3, ipady=4, ipadx=12)
+    # Where the Save buttons used to be: takes the user to Step 2 item
+    # entry. Compact height, bottom height still set by Step 3 box.
+    sup_add_items_btn = tk.Button(bottom, text="Add Items Into This Bill", bg=GREEN,
+                                  fg="white", font=("Segoe UI", 8, "bold"))
+    sup_add_items_btn.grid(row=1, column=1, sticky="e", padx=4, ipady=1, ipadx=8)
+    # Save buttons moved up into the Step 2 heading row; bottom height
+    # is still set by the Step 3 box, so table heights are unchanged.
 
     def sup_selected_id():
         sel = sup_tree.selection()
@@ -4434,25 +4452,59 @@ def run_app():
             sup_unit.set(row["unit"] or "Pcs")
     attach_suggestions(sup_item,
                        lambda: [r["name"] for r in db.conn.execute("SELECT name FROM items ORDER BY name")],
-                       sup_fill_item, after_pick=lambda: sup_qty.focus_set())
+                       sup_fill_item, on_enter_fallback=lambda: (sup_add_item(), "break")[1],
+                       after_pick=lambda: sup_qty.focus_set())
 
     def sup_add_item():
         name, qty, price = sup_item.get().strip(), num(sup_qty.get()), num(sup_price.get())
         sale = num(sup_sale.get())
         if not name or qty <= 0:
-            sup_msg.config(fg=RED, text="Write item name and quantity first."); return
+            sup_msg.config(fg=RED, text="Write item name and quantity first.")
+            (sup_item if not name else sup_qty).focus_set(); return
         if sale and sale < price:
-            sup_msg.config(fg=RED, text="Sale price is less than purchase price."); return
+            sup_msg.config(fg=RED, text="Sale price is less than purchase price.")
+            sup_sale.focus_set(); return
         sup_state["items"].append({"name": name, "qty": qty, "purchase": price,
                                    "sale": sale, "unit": sup_unit.get() or "Pcs"})
         sup_items_tree.insert("", "end", values=(name, money(qty), sup_unit.get(),
                                                  money(price), money(sale) if sale else "-",
-                                                 money(qty * price)))
+                                                 money(qty * price), "✕"))
         sup_total_lbl.config(text=f"Bill Total: {money(sum(i['qty']*i['purchase'] for i in sup_state['items']))} PKR")
         sup_msg.config(fg=GREEN, text="")
         for e in (sup_item, sup_qty, sup_price, sup_sale):
             e.delete(0, "end")
         sup_item.focus_set()
+
+    def sup_cross_click(event):
+        # Red ✕ at the end of the row: one click removes that item only.
+        if sup_items_tree.identify_column(event.x) == "#7":
+            row_id = sup_items_tree.identify_row(event.y)
+            if row_id:
+                total = remove_supplier_item(
+                    sup_state["items"], sup_items_tree.index(row_id))
+                sup_items_tree.delete(row_id)
+                sup_total_lbl.config(text=f"Bill Total: {money(total)} PKR")
+    sup_items_tree.bind("<ButtonRelease-1>", sup_cross_click)
+
+    def sup_enter_add(field_name):
+        # Enter in Qty/Purchase/Sale/Unit = + Add Item; focus returns
+        # to Item Name (sup_add_item does that) for the next item.
+        if supplier_enter_action(field_name) == "add":
+            sup_add_item()
+        return "break"
+    for _w, _f in ((sup_qty, "qty"), (sup_price, "purchase"),
+                   (sup_sale, "sale"), (sup_unit, "unit")):
+        _w.bind("<Return>", lambda _e, f=_f: sup_enter_add(f))
+        _w.bind("<KP_Enter>", lambda _e, f=_f: sup_enter_add(f))
+
+    def sup_add_items_into_bill():
+        sid = sup_selected_id()
+        if not sid or not db.supplier(sid):
+            sup_msg.config(fg=RED, text="Select a supplier first, then add items into this bill.")
+            sup_name.focus_set(); return False
+        sup_msg.config(fg=GREEN, text="Add items into this bill, then press Save Supplier Bill.")
+        sup_item.focus_set(); return True
+    sup_add_items_btn.config(command=sup_add_items_into_bill)
 
     def sup_whatsapp_text(sup, bill_no, bill_date, items, previous, total):
         digits = "".join(ch for ch in str(sup["phone"] or "") if ch.isdigit())
@@ -4608,7 +4660,7 @@ def run_app():
                 sup_items_tree.insert("", "end", values=(
                     i["name"], money(i["qty"]), i["unit"], money(i["purchase"]),
                     money(i["sale"]) if i["sale"] else "-",
-                    money(i["qty"] * i["purchase"])))
+                    money(i["qty"] * i["purchase"]), "✕"))
             sup_total_lbl.config(
                 text=f"Bill Total: {money(sum(i['qty']*i['purchase'] for i in sup_state['items']))} PKR")
             sup_save_bill_btn.config(text="Update Supplier Bill")

@@ -572,3 +572,44 @@ def test_customer_panel_and_exact_click_filter():
         assert db.bills_for_client(by_name["Bilal Ahmed"][0]["id"])==[]
         assert db.bills_for_client(by_name["Umair Manzoor"][0]["id"])==[]
         db.conn.close()
+
+def test_supplier_item_cross_removal_and_no_low_stock_banner():
+    from main import remove_supplier_item
+    items=[{"name":"pen","qty":100,"purchase":80},
+           {"name":"pencil","qty":50,"purchase":20},
+           {"name":"copy","qty":10,"purchase":150}]
+    # ✕ on pencil: only that row goes, total updates 8000+1500
+    assert remove_supplier_item(items,1)==9500
+    assert [i["name"] for i in items]==["pen","copy"]
+    # ✕ on first row, then out-of-range changes nothing
+    assert remove_supplier_item(items,0)==1500
+    assert remove_supplier_item(items,5)==1500
+    assert [i["name"] for i in items]==["copy"]
+    # Saved Items: Low Stock Alert red line removed (Settings threshold
+    # label "Low Stock Alert When Qty..." is a different, kept setting)
+    src=open(os.path.join(os.path.dirname(__file__),"main.py"),encoding="utf-8").read()
+    assert "alert_lbl" not in src
+    assert 'Low Stock Alert:  ' not in src
+    # Save buttons are created in the Step 2 heading row, not bottom
+    assert 'tk.Button(step2_bar, text="Save Supplier Bill"' in src
+    assert 'tk.Button(step2_bar, text="Save Bill + WhatsApp"' in src
+    assert 'bill_btns' not in src
+
+def test_supplier_enter_adds_item_and_add_items_button():
+    from main import supplier_enter_action
+    # Item Name Enter picks first suggestion; no suggestion = add attempt
+    assert supplier_enter_action("item", has_suggestion=True)=="pick"
+    assert supplier_enter_action("item", has_suggestion=False)=="add"
+    # Qty/Purchase/Sale/Unit Enter = + Add Item (Samar's Sale Price case)
+    for f in ("qty","purchase","sale","unit"):
+        assert supplier_enter_action(f)=="add"
+    assert supplier_enter_action("bill_no")=="none"
+    src=open(os.path.join(os.path.dirname(__file__),"main.py"),encoding="utf-8").read()
+    # Enter + keypad Enter bound on all four fields, focus back to Item Name
+    assert '(sup_qty, "qty"), (sup_price, "purchase")' in src
+    assert '(sup_sale, "sale"), (sup_unit, "unit")' in src
+    assert 'bind("<KP_Enter>"' in src
+    # Bottom-right Add Items Into This Bill button + supplier-first message
+    assert 'text="Add Items Into This Bill"' in src
+    assert "Select a supplier first, then add items into this bill." in src
+    assert "sup_add_items_btn.config(command=sup_add_items_into_bill)" in src
