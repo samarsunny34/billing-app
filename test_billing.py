@@ -356,3 +356,115 @@ def test_supplier_payment_and_bill_edit_delete():
         assert db.search_items("copy")[0]["stock"]==0
         assert db.supplier_balance(sid)==0 and db.supplier_ledger(sid)==[]
         db.conn.close()
+
+
+# ----- Import / Export (Pixemsoft migration) -----
+from main import parse_import_rows, read_table_file, write_table_file
+
+def test_import_products_csv_flexible_headers_duplicates_invalid():
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        db.add_item("pen",10,70,90,barcode="111")
+        path=os.path.join(d,"products.csv")
+        with open(path,"w",encoding="utf-8") as fh:
+            fh.write("Pixemsoft Products Export\n")
+            fh.write("Item Name,Quantity,Cost Price,Selling Price,Unit,Barcode\n")
+            fh.write("Pen,100,80,100,Pcs,111\n")          # update by barcode/name
+            fh.write("Copy,50,120,150,Pcs,222\n")          # new
+            fh.write("Copy,60,125,155,Pcs,222\n")          # dup in file, last wins
+            fh.write("Bad Stock,xyz,10,20,Pcs,\n")         # invalid number
+            fh.write(",5,10,20,Pcs,\n")                    # invalid no name
+            fh.write("Cheap,5,100,50,Pcs,\n")              # invalid sale<purchase
+        records,invalid=parse_import_rows(read_table_file(path),"products")
+        preview=db.preview_import_products(records,invalid)
+        assert preview=={"new":1,"update":1,"invalid":3,"merged":1,"total":3},preview
+        # preview/cancel changes nothing at DB layer
+        assert db.search_items("pen")[0]["stock"]==10
+        assert db.search_items("copy")==[]
+        result=db.apply_import_products(records,invalid)
+        assert result["new"]==1 and result["update"]==1
+        pen=db.search_items("pen")[0]; copy=db.search_items("copy")[0]
+        assert (pen["stock"],pen["purchase"],pen["sale"])==(100,80,100)
+        assert (copy["stock"],copy["purchase"],copy["sale"],copy["barcode"])==(60,125,155,"222")
+        assert db.conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]==2
+        db.close() if hasattr(db,"close") else db.conn.close()
+
+def test_import_customers_xlsx_opening_balance_and_reimport():
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        path=os.path.join(d,"customers.xlsx")
+        write_table_file(path,["Customer Name","Mobile","Opening Balance"],[
+            ["Ahmed Ali","03001234567",35000],
+            ["Bilal","03219876543",0],
+            ["Ahmed Ali","03001234567",35000],   # duplicate in file
+            ["","03000000000",500],               # invalid no name
+        ])
+        records,invalid=parse_import_rows(read_table_file(path),"customers")
+        preview=db.preview_import_customers(records,invalid)
+        assert preview["new"]==2 and preview["update"]==0 and preview["invalid"]==1
+        db.apply_import_customers(records,invalid)
+        # opening balance = previous balance for Bill + Client Balances
+        assert db.previous_balance("Ahmed Ali","03001234567")==35000
+        opening=db.conn.execute("SELECT * FROM bills WHERE bill_no='OPENING'").fetchall()
+        assert len(opening)==1 and opening[0]["grand"]-opening[0]["previous"]==0  # no fake sale
+        # re-import same file: update, balance NOT doubled, no new bill
+        result=db.apply_import_customers(records,invalid)
+        assert result["new"]==0 and result["update"]==2
+        assert db.previous_balance("Ahmed Ali","03001234567")==35000
+        assert db.conn.execute("SELECT COUNT(*) FROM bills").fetchone()[0]==1
+        assert db.conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0]==2
+        # corrected balance updates opening bill in place
+        rec2,_=parse_import_rows([["Client Name","Phone","Due"],
+                                  ["Ahmed Ali","03001234567","30,000"]],"customers")
+        db.apply_import_customers(rec2)
+        assert db.previous_balance("Ahmed Ali","03001234567")==30000
+        assert db.conn.execute("SELECT COUNT(*) FROM bills").fetchone()[0]==1
+        db.conn.close()
+
+def test_export_round_trip_products_customers_csv_and_xlsx():
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        db.add_item("Sugar 1kg",12500,100,120,unit="Kg",barcode="8964001234567")
+        db.add_item("Loose Tea",40,380,450)
+        rec,_=parse_import_rows([["Customer Name","Phone","Balance"],
+                                 ["Ahmed","03001234567",5000]],"customers")
+        db.apply_import_customers(rec)
+        for ext in ("xlsx","csv"):
+            ppath=os.path.join(d,f"products.{ext}")
+            write_table_file(ppath,*db.export_products())
+            records,invalid=parse_import_rows(read_table_file(ppath),"products")
+            assert invalid==0 and len(records)==2
+            sugar=[r for r in records if r["name"]=="Sugar 1kg"][0]
+            assert sugar["stock"]==12500 and sugar["unit"]=="Kg"
+            assert sugar["barcode"]=="8964001234567"
+            cpath=os.path.join(d,f"customers.{ext}")
+            write_table_file(cpath,*db.export_customers())
+            crec,cinv=parse_import_rows(read_table_file(cpath),"customers")
+            assert cinv==0 and crec[0]["phone"]=="03001234567" and crec[0]["balance"]==5000
+        # round-trip into a fresh DB keeps balance
+        db2=DB(os.path.join(d,"t2.db"))
+        db2.apply_import_products(records)
+        db2.apply_import_customers(crec)
+        assert db2.previous_balance("Ahmed","03001234567")==5000
+        assert db2.search_items("sugar")[0]["stock"]==12500
+        db.conn.close(); db2.conn.close()
+
+def test_import_bad_file_and_barcode_conflict_change_nothing():
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        db.add_item("Pen",10,80,100,barcode="111")
+        db.add_item("Copy",10,120,150,barcode="222")
+        try:
+            parse_import_rows([["Foo","Bar"],["x","1"]],"products"); assert False
+        except ValueError as ex:
+            assert "No name column" in str(ex)
+        # barcode of Pen with name of Copy = conflict, skipped as invalid
+        records,invalid=parse_import_rows(
+            [["Product Name","Stock","Purchase Price","Sale Price","Barcode"],
+             ["Copy","999","1","2","111"]],"products")
+        preview=db.preview_import_products(records,invalid)
+        assert preview["invalid"]==1 and preview["new"]==0 and preview["update"]==0
+        db.apply_import_products(records,invalid)
+        assert db.search_items("copy")[0]["stock"]==10
+        assert db.search_items("pen")[0]["stock"]==10
+        db.conn.close()

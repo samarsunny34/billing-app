@@ -4,7 +4,9 @@
 Single-file desktop app (Tkinter + SQLite, no extra installs).
 Pages: Bill, Saved Items, Old Bills, Suppliers, Report, Settings.
 """
+import csv
 import hashlib
+import io
 import hmac
 import json
 import os
@@ -18,6 +20,9 @@ import threading
 import time
 import urllib.parse
 import webbrowser
+import zipfile
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as _xml_escape
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -180,6 +185,277 @@ def latest_pending(bills):
         if key not in latest or b["id"] > latest[key]["id"]:
             latest[key] = b
     return sum(max(b["balance"], 0) for b in latest.values())
+
+
+# ----- Import / Export (CSV + Excel .xlsx, standard library only) -----
+# Migrating shops (e.g. from Pixemsoft POS) export products/customers to
+# Excel or CSV; column names vary, so headers are matched flexibly.
+_PRODUCT_ALIASES = {
+    "name": ("productname", "itemname", "product", "item", "name",
+             "productdescription", "itemdescription"),
+    "stock": ("stock", "qty", "quantity", "stockqty", "stockquantity",
+              "openingstock", "currentstock", "inventory", "stockinhand"),
+    "purchase": ("purchaseprice", "purchase", "costprice", "cost",
+                 "buyingprice", "purchaserate", "costrate"),
+    "sale": ("saleprice", "sellingprice", "sale", "price", "salesprice",
+             "retailprice", "salerate", "sellingrate", "mrp"),
+    "unit": ("unit", "uom", "unitname"),
+    "barcode": ("barcode", "barcodeno", "barcodenumber", "barcodecode",
+                "ean", "upc"),
+}
+_CUSTOMER_ALIASES = {
+    "name": ("customername", "clientname", "customer", "client", "name"),
+    "phone": ("phone", "mobile", "phoneno", "phonenumber", "mobileno",
+              "mobilenumber", "contact", "contactno", "telephone"),
+    "balance": ("balance", "openingbalance", "due", "dues", "remaining",
+                "remainingbalance", "amountdue", "previousbalance",
+                "openingdues", "creditbalance", "udhar"),
+}
+_UNIT_ALIASES = {
+    "pcs": "Pcs", "pc": "Pcs", "piece": "Pcs", "pieces": "Pcs",
+    "kg": "Kg", "kgs": "Kg", "kilogram": "Kg", "kilograms": "Kg",
+    "gram": "Gram", "grams": "Gram", "g": "Gram", "gm": "Gram",
+    "mann": "Mann", "maund": "Mann", "litre": "Litre", "liter": "Litre",
+    "litres": "Litre", "liters": "Litre", "ltr": "Litre",
+    "dozen": "Dozen", "doz": "Dozen",
+}
+
+
+def _norm_header(value):
+    h = re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+    for suffix in ("pkr", "rs"):
+        if h.endswith(suffix) and len(h) > len(suffix):
+            h = h[: -len(suffix)]
+    return h
+
+
+def _parse_number(value):
+    """Strict number for import: '' -> None, junk -> ValueError.
+    Accepts 1,250 / Rs 1,250 / (500) meaning -500."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    t = str(value).strip()
+    if not t or t == "-":
+        return None
+    negative = t.startswith("(") and t.endswith(")")
+    t = t.strip("()").replace(",", "").replace(" ", "")
+    t = re.sub(r"(?i)^(rs\.?|pkr)", "", t)
+    t = re.sub(r"(?i)(rs\.?|pkr)$", "", t)
+    if not t:
+        return None
+    result = float(t)  # raises ValueError on junk, caller marks invalid
+    return -result if negative else result
+
+
+def _clean_code(value):
+    """Barcode/phone from a sheet: keep leading zeros, drop the '.0'
+    Excel adds to numbers, remove spaces and dashes in phones."""
+    t = str(value or "").strip()
+    if re.fullmatch(r"\d+\.0+", t):
+        t = t.split(".")[0]
+    return "".join(t.split())
+
+
+def _clean_phone(value):
+    t = _clean_code(value).replace("-", "")
+    return "" if t and set(t) == {"0"} else t
+
+
+def _col_index(ref):
+    letters = re.match(r"[A-Z]+", str(ref or "")).group(0)
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - 64)
+    return idx - 1
+
+
+def _read_xlsx(path):
+    ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+          "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships"}
+    with zipfile.ZipFile(path) as zf:
+        names = set(zf.namelist())
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in root.findall("m:si", ns):
+                shared.append("".join(t.text or "" for t in si.iter(
+                    "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t")))
+        # First sheet via workbook + rels; fall back to sheet1.xml.
+        sheet_path = "xl/worksheets/sheet1.xml"
+        try:
+            wb = ET.fromstring(zf.read("xl/workbook.xml"))
+            rels = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            rel_map = {rel.get("Id"): rel.get("Target") for rel in rels}
+            first = wb.find("m:sheets/m:sheet", ns)
+            target = rel_map.get(first.get(
+                "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"), "")
+            if target:
+                sheet_path = target.lstrip("/")
+                if not sheet_path.startswith("xl/"):
+                    sheet_path = "xl/" + sheet_path
+        except Exception:
+            pass
+        root = ET.fromstring(zf.read(sheet_path))
+    rows = []
+    for row in root.iter("{http://schemas.openxmlformats.org/spreadsheetml/2006/main}row"):
+        cells = {}
+        for cell in row.findall("m:c", ns):
+            idx = _col_index(cell.get("r", "A1"))
+            kind = cell.get("t", "")
+            if kind == "inlineStr":
+                value = "".join(t.text or "" for t in cell.iter(
+                    "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t"))
+            else:
+                v = cell.find("m:v", ns)
+                value = "" if v is None or v.text is None else v.text
+                if kind == "s" and value != "":
+                    value = shared[int(float(value))]
+            cells[idx] = value
+        if cells:
+            rows.append([cells.get(i, "") for i in range(max(cells) + 1)])
+    return rows
+
+
+def read_table_file(path):
+    """Read a .csv or .xlsx file into rows of strings (first row may be
+    a title; header detection happens in parse_import_rows)."""
+    ext = os.path.splitext(str(path))[1].lower()
+    if ext == ".xlsx":
+        return _read_xlsx(path)
+    if ext in (".csv", ".txt"):
+        with open(path, "r", encoding="utf-8-sig", newline="") as fh:
+            text = fh.read()
+        try:
+            dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t")
+        except csv.Error:
+            dialect = csv.excel
+        return [row for row in csv.reader(io.StringIO(text), dialect)]
+    raise ValueError("Choose a CSV or Excel (.xlsx) file.")
+
+
+def _col_letter(idx):
+    letters = ""
+    idx += 1
+    while idx:
+        idx, rem = divmod(idx - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def write_table_file(path, headers, rows):
+    """Write CSV or .xlsx (by extension) with no extra installs."""
+    ext = os.path.splitext(str(path))[1].lower()
+    if ext == ".csv":
+        with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(headers)
+            writer.writerows(rows)
+        return
+    if ext != ".xlsx":
+        raise ValueError("Save as CSV or Excel (.xlsx).")
+    def cell_xml(r, c, value):
+        ref = f"{_col_letter(c)}{r}"
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return f'<c r="{ref}"><v>{value}</v></c>'
+        return (f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">'
+                f'{_xml_escape(str(value if value is not None else ""))}</t></is></c>')
+    sheet_rows = []
+    for r, row in enumerate([headers] + list(rows), start=1):
+        sheet_rows.append(f'<row r="{r}">' + "".join(
+            cell_xml(r, c, v) for c, v in enumerate(row)) + "</row>")
+    sheet = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+             f'<sheetData>{"".join(sheet_rows)}</sheetData></worksheet>')
+    workbook = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>')
+    rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+    wb_rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+               '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+               '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>')
+    content_types = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                     '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                     '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                     '<Default Extension="xml" ContentType="application/xml"/>'
+                     '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                     '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>')
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("xl/workbook.xml", workbook)
+        zf.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet)
+
+
+def parse_import_rows(rows, kind):
+    """Map sheet rows to product/customer records using flexible headers.
+    Returns (records, invalid_count). Raises ValueError when no usable
+    header row (with a name column) is found in the first 10 rows."""
+    aliases = _PRODUCT_ALIASES if kind == "products" else _CUSTOMER_ALIASES
+    header_at, columns = None, {}
+    for i, row in enumerate(rows[:10]):
+        found = {}
+        for idx, cell in enumerate(row):
+            h = _norm_header(cell)
+            for field, names in aliases.items():
+                if h in names and field not in found:
+                    found[field] = idx
+        if "name" in found and len(found) >= 2:
+            header_at, columns = i, found
+            break
+        if "name" in found and header_at is None:
+            header_at, columns = i, found
+    if header_at is None:
+        raise ValueError(
+            "No name column found in this file. The first row should have "
+            "headings like Product Name, Stock, Purchase Price, Sale Price."
+            if kind == "products" else
+            "No name column found in this file. The first row should have "
+            "headings like Customer Name, Phone, Balance.")
+
+    def cell(row, field):
+        idx = columns.get(field)
+        return row[idx] if idx is not None and idx < len(row) else ""
+
+    records, invalid = [], 0
+    for row in rows[header_at + 1:]:
+        if not any(str(c).strip() for c in row):
+            continue  # blank line, not an error
+        name = str(cell(row, "name") or "").strip()
+        if not name:
+            invalid += 1
+            continue
+        try:
+            if kind == "products":
+                stock = _parse_number(cell(row, "stock")) or 0
+                purchase = _parse_number(cell(row, "purchase")) or 0
+                sale = _parse_number(cell(row, "sale"))
+                if sale is None or sale == 0:
+                    sale = purchase
+                if stock < 0 or purchase < 0 or sale < 0:
+                    raise ValueError("negative")
+                if purchase > 0 and sale < purchase:
+                    raise ValueError("sale below purchase")
+                unit_raw = str(cell(row, "unit") or "").strip()
+                unit = _UNIT_ALIASES.get(unit_raw.lower(), unit_raw or "Pcs")
+                records.append({"name": name, "stock": stock,
+                                "purchase": purchase, "sale": sale,
+                                "unit": unit,
+                                "barcode": normalize_barcode(
+                                    _clean_code(cell(row, "barcode")))})
+            else:
+                balance = _parse_number(cell(row, "balance")) or 0
+                records.append({"name": name,
+                                "phone": _clean_phone(cell(row, "phone")),
+                                "balance": balance})
+        except (ValueError, TypeError):
+            invalid += 1
+    return records, invalid
 
 
 class DB:
@@ -538,6 +814,187 @@ class DB:
             "SELECT balance FROM bills WHERE client_id=? ORDER BY id DESC LIMIT 1",
             (client_id,)).fetchone()
         return float(bill["balance"]) if bill else 0.0
+
+    # ----- Import / Export (products & customers) -----
+    def _dedupe_products(self, records):
+        """Last row wins inside one file (by barcode, else name+unit)."""
+        seen, order = {}, []
+        for rec in records:
+            key = ("b", rec["barcode"]) if rec.get("barcode") else (
+                "n", rec["name"].strip().lower(), (rec.get("unit") or "Pcs").lower())
+            if key not in seen:
+                order.append(key)
+            seen[key] = rec
+        return [seen[k] for k in order], len(records) - len(order)
+
+    def _match_product(self, rec):
+        """Existing item for an import row, or 'conflict' when barcode and
+        name point at two different items. items.name is unique, so a
+        same-name row updates that item even if the unit differs."""
+        by_barcode = self.find_item_by_barcode(rec.get("barcode", ""))
+        by_name = self.conn.execute(
+            "SELECT * FROM items WHERE name=? COLLATE NOCASE LIMIT 1",
+            (rec["name"].strip(),)).fetchone()
+        if by_barcode is not None and by_name is not None \
+                and int(by_barcode["id"]) != int(by_name["id"]):
+            return "conflict"
+        return by_barcode or by_name
+
+    def preview_import_products(self, records, invalid=0):
+        deduped, merged = self._dedupe_products(records)
+        new = update = conflict = 0
+        for rec in deduped:
+            match = self._match_product(rec)
+            if match == "conflict":
+                conflict += 1
+            elif match is not None:
+                update += 1
+            else:
+                new += 1
+        return {"new": new, "update": update, "invalid": invalid + conflict,
+                "merged": merged, "total": len(records)}
+
+    def apply_import_products(self, records, invalid=0):
+        """One transaction: any failure rolls the whole import back."""
+        preview = self.preview_import_products(records, invalid)
+        deduped, _merged = self._dedupe_products(records)
+        try:
+            for rec in deduped:
+                match = self._match_product(rec)
+                if match == "conflict":
+                    continue
+                if match is not None:
+                    self.conn.execute(
+                        "UPDATE items SET name=?,stock=?,purchase=?,sale=?,"
+                        "barcode=?,unit=? WHERE id=?",
+                        (rec["name"].strip(), num(rec["stock"]),
+                         num(rec["purchase"]), num(rec["sale"]),
+                         rec.get("barcode", ""), rec.get("unit") or "Pcs",
+                         match["id"]))
+                else:
+                    self.conn.execute(
+                        "INSERT INTO items(name,stock,purchase,sale,barcode,unit)"
+                        " VALUES(?,?,?,?,?,?)",
+                        (rec["name"].strip(), num(rec["stock"]),
+                         num(rec["purchase"]), num(rec["sale"]),
+                         rec.get("barcode", ""), rec.get("unit") or "Pcs"))
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return preview
+
+    def _dedupe_customers(self, records):
+        seen, order = {}, []
+        for rec in records:
+            phone = _clean_phone(rec.get("phone", ""))
+            key = ("p", phone) if phone else ("n", rec["name"].strip().lower())
+            if key not in seen:
+                order.append(key)
+            seen[key] = rec
+        return [seen[k] for k in order], len(records) - len(order)
+
+    def _match_customer(self, rec):
+        phone = _clean_phone(rec.get("phone", ""))
+        if phone:
+            row = self.conn.execute(
+                "SELECT * FROM clients WHERE phone=? ORDER BY id LIMIT 1",
+                (phone,)).fetchone()
+            if row is not None:
+                return row
+            # Same rule as find_client: a real phone matching nobody is a
+            # different person; only adopt a same-name client with no phone.
+            return self.conn.execute(
+                "SELECT * FROM clients WHERE name=? COLLATE NOCASE"
+                " AND (phone IS NULL OR TRIM(phone)='') ORDER BY id LIMIT 1",
+                (rec["name"].strip(),)).fetchone()
+        return self.conn.execute(
+            "SELECT * FROM clients WHERE name=? COLLATE NOCASE ORDER BY id LIMIT 1",
+            (rec["name"].strip(),)).fetchone()
+
+    def preview_import_customers(self, records, invalid=0):
+        deduped, merged = self._dedupe_customers(records)
+        new = update = 0
+        for rec in deduped:
+            if self._match_customer(rec) is not None:
+                update += 1
+            else:
+                new += 1
+        return {"new": new, "update": update, "invalid": invalid,
+                "merged": merged, "total": len(records)}
+
+    def _set_opening_balance(self, client_id, name, phone, balance):
+        """Make the imported balance the client's previous balance.
+        An OPENING bill with previous=grand=balance adds 0 to Total Sale
+        (grand-previous) and shows in Client Balances / Bill previous.
+        Re-importing the same balance changes nothing; correcting it
+        updates the OPENING bill in place when it is still the latest."""
+        balance = num(balance)
+        latest = self.conn.execute(
+            "SELECT * FROM bills WHERE client_id=? ORDER BY id DESC LIMIT 1",
+            (client_id,)).fetchone()
+        current = float(latest["balance"]) if latest else 0.0
+        if current == balance:
+            return
+        today = date.today().strftime("%d-%m-%Y")
+        if latest is not None and str(latest["bill_no"]) == "OPENING":
+            self.conn.execute(
+                "UPDATE bills SET bill_date=?,client=?,phone=?,previous=?,"
+                "grand=?,balance=? WHERE id=?",
+                (today, name, phone, balance, balance, balance, latest["id"]))
+        else:
+            self.conn.execute(
+                "INSERT INTO bills(bill_no,bill_date,client,phone,subtotal,"
+                "discount,previous,grand,paid,balance,client_id,order_ref)"
+                " VALUES('OPENING',?,?,?,0,0,?,?,0,?,?,'')",
+                (today, name, phone, balance, balance, balance, client_id))
+
+    def apply_import_customers(self, records, invalid=0):
+        preview = self.preview_import_customers(records, invalid)
+        deduped, _merged = self._dedupe_customers(records)
+        try:
+            for rec in deduped:
+                name = rec["name"].strip()
+                phone = _clean_phone(rec.get("phone", ""))
+                match = self._match_customer(rec)
+                if match is not None:
+                    client_id = int(match["id"])
+                    self.conn.execute(
+                        "UPDATE clients SET name=?,phone=? WHERE id=?",
+                        (name, phone or (match["phone"] or ""), client_id))
+                    self.conn.execute(
+                        "UPDATE bills SET client=?,phone=? WHERE client_id=?",
+                        (name, phone or (match["phone"] or ""), client_id))
+                    phone = phone or (match["phone"] or "")
+                else:
+                    cur = self.conn.execute(
+                        "INSERT INTO clients(name,phone) VALUES(?,?)",
+                        (name, phone))
+                    client_id = cur.lastrowid
+                self._set_opening_balance(client_id, name, phone,
+                                          rec.get("balance", 0))
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return preview
+
+    def export_products(self):
+        headers = ["Product Name", "Stock", "Purchase Price", "Sale Price",
+                   "Unit", "Barcode"]
+        rows = [[r["name"], r["stock"], r["purchase"], r["sale"],
+                 r["unit"] or "Pcs", r["barcode"] or ""]
+                for r in self.conn.execute("SELECT * FROM items ORDER BY name")]
+        return headers, rows
+
+    def export_customers(self):
+        headers = ["Customer Name", "Phone", "Balance"]
+        rows = []
+        for r in self.conn.execute("SELECT * FROM clients ORDER BY name"):
+            rows.append([r["name"], r["phone"] or "",
+                         self.previous_balance_for_client(r["id"])])
+        return headers, rows
+
 
     def bill_with_items(self, bill_id):
         row = self.conn.execute("SELECT * FROM bills WHERE id=?", (bill_id,)).fetchone()
@@ -3486,6 +3943,88 @@ def run_app():
                   command=lambda a=action: pin_action(a)).grid(
                       row=0, column=i, sticky="ew", padx=2, ipady=4, ipadx=4)
         pin_btns.columnconfigure(i, weight=1)
+
+    # ----- Import / Export (inside Settings, so PIN-locked with it) -----
+    import_box = tk.Frame(right_col, bg="white", bd=1, relief="solid")
+    import_box.pack(fill="x", pady=(10, 0), ipadx=14, ipady=8)
+    tk.Label(import_box, text="Import / Export", bg="white", fg=NAVY,
+             font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(2, 0), padx=10)
+    tk.Label(import_box, text="Bring products/customers from old software "
+                              "(Excel or CSV), or export this data. "
+                              "Import shows counts first; nothing changes "
+                              "until you confirm.",
+             bg="white", fg="#666666", font=("Segoe UI", 9),
+             wraplength=340, justify="left").pack(anchor="w", padx=10)
+
+    def import_data(kind):
+        path = filedialog.askopenfilename(
+            title=f"Choose {kind} file (Excel or CSV)",
+            filetypes=[("Excel / CSV", "*.xlsx *.csv"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            records, invalid = parse_import_rows(read_table_file(path), kind)
+            preview = (db.preview_import_products(records, invalid)
+                       if kind == "products"
+                       else db.preview_import_customers(records, invalid))
+        except Exception as exc:
+            messagebox.showwarning(
+                "Import", f"Could not read this file. Nothing was changed.\n\n{exc}")
+            return
+        label = "Products" if kind == "products" else "Customers"
+        extra = ("\nCustomer balance will be set as previous balance."
+                 if kind == "customers" else "")
+        if not messagebox.askyesno(
+                f"Import {label}",
+                f"File: {os.path.basename(path)}\n\n"
+                f"New {label.lower()}: {preview['new']}\n"
+                f"Already exist, will update: {preview['update']}\n"
+                f"Invalid rows, will skip: {preview['invalid']}\n"
+                f"{extra}\n\nImport now?"):
+            return  # cancel: nothing was written
+        try:
+            result = (db.apply_import_products(records, invalid)
+                      if kind == "products"
+                      else db.apply_import_customers(records, invalid))
+        except Exception as exc:
+            messagebox.showwarning(
+                "Import", f"Import failed. Nothing was changed.\n\n{exc}")
+            return
+        refresh_items(); refresh_old(); refresh_bill()
+        messagebox.showinfo(
+            f"Import {label}",
+            f"Done.\nNew: {result['new']}\nUpdated: {result['update']}\n"
+            f"Skipped invalid rows: {result['invalid']}")
+
+    def export_data(kind):
+        headers, rows = (db.export_products() if kind == "products"
+                         else db.export_customers())
+        path = filedialog.asksaveasfilename(
+            title=f"Export {kind}",
+            initialfile=f"{kind}.xlsx", defaultextension=".xlsx",
+            filetypes=[("Excel (.xlsx)", "*.xlsx"), ("CSV (.csv)", "*.csv")])
+        if not path:
+            return
+        try:
+            write_table_file(path, headers, rows)
+        except Exception as exc:
+            messagebox.showwarning("Export", f"Could not save the file.\n\n{exc}")
+            return
+        messagebox.showinfo(
+            "Export", f"{len(rows)} {kind} exported to:\n{path}")
+
+    import_btns = tk.Frame(import_box, bg="white")
+    import_btns.pack(anchor="w", fill="x", pady=4, padx=10)
+    for i, (text, command) in enumerate([
+            ("Import Products", lambda: import_data("products")),
+            ("Import Customers", lambda: import_data("customers")),
+            ("Export Products", lambda: export_data("products")),
+            ("Export Customers", lambda: export_data("customers"))]):
+        tk.Button(import_btns, text=text, font=("Segoe UI", 10, "bold"),
+                  bg=NAVY if text.startswith("Import") else GREEN, fg="white",
+                  command=command).grid(row=i // 2, column=i % 2, sticky="ew",
+                                        padx=2, pady=2, ipady=4, ipadx=4)
+        import_btns.columnconfigure(i % 2, weight=1)
 
 
     # ---------------- Suppliers page ----------------
