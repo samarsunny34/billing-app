@@ -94,23 +94,46 @@ def compute_totals(items, discount=0, previous=0, paid=0):
     return subtotal, grand, balance
 
 
+def name_starts_with(value, typed):
+    """Starts-with search (Samar 2026-12-27): the name, or any word in
+    the name, must START with the typed text. Typing 'a' matches
+    'Ahmed' and 'Hafiz Ahmed' but NOT 'hafiz' (a is mid-word there),
+    so search stays short and useful with hundreds of clients."""
+    t = str(typed or "").strip().lower()
+    if not t:
+        return True
+    low = str(value or "").strip().lower()
+    if low.startswith(t):
+        return True
+    # any word (split on space / punctuation) starting with typed text;
+    # also handles a typed phrase starting at a word boundary
+    return (" " + t) in (" " + re.sub(r"[^0-9a-z]+", " ", low))
+
+
+def prefix_match(value, typed):
+    """Phone / ID / bill number / barcode: starts-with only."""
+    t = str(typed or "").strip().lower()
+    return not t or str(value or "").strip().lower().startswith(t)
+
+
 def suggestion_matches(values, typed, limit=8):
     """Suggestions while typing: exact match first, then names starting
-    with the typed text, then names containing it. An exact match must
-    stay visible (typing 'pen' must not hide 'pen' and leave 'pencil')."""
+    with the typed text, then names with a word starting with it.
+    Mid-word letters never match ('a' must not bring 'hafiz'). An exact
+    match must stay visible (typing 'pen' keeps 'pen' before 'pencil')."""
     t = str(typed or "").strip().lower()
     if not t:
         return []
-    exact, prefix, contains = [], [], []
+    exact, prefix, word = [], [], []
     for v in values:
-        low = str(v).lower()
+        low = str(v).strip().lower()
         if low == t:
             exact.append(v)
         elif low.startswith(t):
             prefix.append(v)
-        elif t in low:
-            contains.append(v)
-    return (exact + prefix + contains)[:limit]
+        elif name_starts_with(v, t):
+            word.append(v)
+    return (exact + prefix + word)[:limit]
 
 
 def normalize_barcode(code):
@@ -651,9 +674,16 @@ class DB:
 
     def search_items(self, query=""):
         q = str(query or "").strip()
-        return self.conn.execute(
-            "SELECT * FROM items WHERE name LIKE ? OR barcode LIKE ? ORDER BY name",
-            (f"%{q}%", f"%{normalize_barcode(q)}%")).fetchall()
+        rows = self.conn.execute("SELECT * FROM items ORDER BY name").fetchall()
+        if not q:
+            return rows
+        hits = [r for r in rows if name_starts_with(r["name"], q)
+                or prefix_match(r["barcode"], normalize_barcode(q))]
+        # exact name first, then name-start, then word-start
+        hits.sort(key=lambda r: (0 if r["name"].strip().lower() == q.lower()
+                                 else 1 if r["name"].strip().lower().startswith(q.lower())
+                                 else 2, r["name"].lower()))
+        return hits
 
     def _check_barcode_free(self, barcode, exclude_id=None):
         barcode = normalize_barcode(barcode)
@@ -757,11 +787,54 @@ class DB:
 
     def search_bills(self, query="", bill_no=""):
         q, bn = str(query or "").strip(), str(bill_no or "").strip()
-        code = q[2:] if q[:2].lower() == "c-" else ""
-        return self.conn.execute(
-            "SELECT * FROM bills WHERE (client LIKE ? OR phone LIKE ? OR client_id=?)"
-            " AND bill_no LIKE ? ORDER BY id DESC",
-            (f"%{q}%", f"%{q}%", int(code) if code.isdigit() else -1, f"%{bn}%")).fetchall()
+        rows = self.conn.execute("SELECT * FROM bills ORDER BY id DESC").fetchall()
+        def bill_no_hit(value, typed):
+            # 'BILL-000' or just the number part '000' both work
+            v = str(value or "").strip().lower()
+            return prefix_match(v, typed) or prefix_match(v.split("-", 1)[-1], typed)
+        hits = []
+        for r in rows:
+            if q and not (name_starts_with(r["client"], q)
+                          or prefix_match(r["phone"], q)
+                          or prefix_match(self.client_code(r["client_id"]), q)):
+                continue
+            if bn and not bill_no_hit(r["bill_no"], bn):
+                continue
+            hits.append(r)
+        if q:  # exact client name first, newest first inside each group
+            hits.sort(key=lambda r: (0 if str(r["client"] or "").strip().lower() == q.lower()
+                                     else 1, -int(r["id"])))
+        return hits
+
+    def client_balances(self, query=""):
+        """ALL clients, including imported customers with no bills yet
+        (Total Bills 0, Total Remaining 0). LEFT JOIN from clients, so
+        a client row alone is enough; OPENING import bills are not
+        counted as real bills. Optional starts-with search."""
+        rows = self.conn.execute(
+            "SELECT c.id, c.name, c.phone,"
+            " (SELECT COUNT(*) FROM bills WHERE client_id=c.id"
+            "   AND bill_no<>'OPENING') AS n,"
+            " COALESCE((SELECT balance FROM bills WHERE client_id=c.id"
+            "   ORDER BY id DESC LIMIT 1), 0) AS remaining"
+            " FROM clients c ORDER BY remaining DESC, c.name COLLATE NOCASE").fetchall()
+        q = str(query or "").strip()
+        if not q:
+            return rows
+        hits = [r for r in rows if name_starts_with(r["name"], q)
+                or prefix_match(r["phone"], q)
+                or prefix_match(self.client_code(r["id"]), q)]
+        hits.sort(key=lambda r: (0 if str(r["name"] or "").strip().lower() == q.lower()
+                                 else 1, -float(r["remaining"] or 0),
+                                 str(r["name"] or "").lower()))
+        return hits
+
+    def client_suggestion_values(self):
+        """Bill page client suggestions: every client, imported ones
+        included, even with no phone and no bills."""
+        return [f"{c['name']} ({c['phone']})" if c["phone"] else c["name"]
+                for c in self.conn.execute(
+                    "SELECT name, phone FROM clients ORDER BY name COLLATE NOCASE")]
 
     def client_code(self, client_id):
         return f"C-{int(client_id):04d}" if client_id else ""
@@ -1298,9 +1371,9 @@ class DB:
                 continue
             if device_code and d["device_code"] != device_code:
                 continue
-            if q and q not in (d["client_name"] or "").lower() \
-                    and q not in (d["client_phone"] or "").lower() \
-                    and q not in (d["order_no"] or "").lower():
+            if q and not name_starts_with(d["client_name"], q) \
+                    and not prefix_match(d["client_phone"], q) \
+                    and not prefix_match(d["order_no"], q):
                 continue
             d["items"] = self.phone_order_items(d["id"])
             out.append(d)
@@ -2689,9 +2762,7 @@ def run_app():
         entry.bind("<Escape>", lambda _e: hide(), add="+")
         entry.bind("<FocusOut>", lambda _e: root.after(600, hide), add="+")
 
-    attach_suggestions(client_e,
-                       lambda: [f"{c['name']} ({c['phone']})" if c["phone"] else c["name"]
-                                for c in db.conn.execute("SELECT name, phone FROM clients ORDER BY name")],
+    attach_suggestions(client_e, db.client_suggestion_values,
                        auto_previous, after_pick=lambda: item_e.focus_set())
     attach_suggestions(item_e,
                        lambda: [r["name"] for r in db.conn.execute("SELECT name FROM items ORDER BY name")],
@@ -3143,21 +3214,41 @@ def run_app():
     def client_balances():
         win = tk.Toplevel(root)
         win.title("Client Balances - Total Remaining Per Client")
-        win.geometry("820x580")
+        win.geometry("860x620+%d+%d" % (max(0, (root.winfo_screenwidth() - 860) // 2),
+                                        max(0, (root.winfo_screenheight() - 620) // 2)))
+        # Search + count on top: with 376 imported customers the list
+        # is long, so Samar must see the total and find a client fast.
+        top = tk.Frame(win); top.pack(fill="x", padx=10, pady=(10, 4))
+        tk.Label(top, text="Search Client / Phone / ID:",
+                 font=("Segoe UI", 11, "bold")).pack(side="left")
+        e_search = tk.Entry(top, font=("Segoe UI", 12), width=28)
+        e_search.pack(side="left", padx=4, ipady=3)
+        count_lbl = tk.Label(top, text="", font=("Segoe UI", 11, "bold"), fg=NAVY)
+        count_lbl.pack(side="right")
         cols = ["Client ID", "Client Name", "Phone", "Total Bills", "Total Remaining (PKR)"]
-        t = ttk.Treeview(win, columns=cols, show="headings", height=11)
-        for c, w in zip(cols, [110, 240, 180, 110, 200]):
+        tf = tk.Frame(win); tf.pack(fill="both", expand=True, padx=10, pady=6)
+        t = ttk.Treeview(tf, columns=cols, show="headings", height=14)
+        for c, w in zip(cols, [100, 250, 170, 100, 190]):  # room for scrollbar
             t.heading(c, text=c); t.column(c, width=w, anchor="center" if c != "Client Name" else "w")
         t.tag_configure("due", foreground=RED)
-        rows = db.conn.execute(
-            "SELECT c.id, c.name, c.phone, COUNT(b.id) AS n,"
-            " (SELECT balance FROM bills WHERE client_id=c.id ORDER BY id DESC LIMIT 1) AS remaining"
-            " FROM clients c LEFT JOIN bills b ON b.client_id=c.id GROUP BY c.id ORDER BY remaining DESC").fetchall()
-        for r in rows:
-            rem = r["remaining"] or 0
-            t.insert("", "end", iid=str(r["id"]), values=(db.client_code(r["id"]), r["name"], r["phone"] or "",
-                                         r["n"], money(rem)), tags=("due",) if rem > 0 else ())
-        t.pack(fill="both", expand=True, padx=10, pady=10)
+        sb = ttk.Scrollbar(tf, orient="vertical", command=t.yview)
+        t.configure(yscrollcommand=sb.set)
+        t.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        def fill_balances(_=None):
+            total = db.conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0]
+            rows = db.client_balances(e_search.get())
+            t.delete(*t.get_children())
+            for r in rows:
+                rem = r["remaining"] or 0
+                t.insert("", "end", iid=str(r["id"]), values=(db.client_code(r["id"]), r["name"], r["phone"] or "",
+                                             r["n"], money(rem)), tags=("due",) if rem > 0 else ())
+            count_lbl.config(text=f"Showing {len(rows)} of {total} clients")
+        e_search.bind("<KeyRelease>", fill_balances)
+        tk.Button(top, text="Search", bg=NAVY, fg="white",
+                  font=("Segoe UI", 11, "bold"),
+                  command=fill_balances).pack(side="left", padx=3, ipady=3, ipadx=10)
+        fill_balances()
         edit_row = tk.Frame(win); edit_row.pack(fill="x", padx=10, pady=(0, 6))
         tk.Label(edit_row, text="Edit Client - Name:", font=("Segoe UI", 11, "bold")).pack(side="left")
         e_name = tk.Entry(edit_row, font=("Segoe UI", 12)); e_name.pack(side="left", expand=True, fill="x", padx=4, ipady=3)
@@ -3177,16 +3268,16 @@ def run_app():
                 db.update_client(int(sel[0]), e_name.get(), e_phone.get())
             except ValueError as exc:
                 messagebox.showwarning("Edit Client", str(exc), parent=win); return
-            vals = list(t.item(sel[0], "values"))
-            vals[1], vals[2] = e_name.get().strip(), e_phone.get().strip()
-            t.item(sel[0], values=vals)
+            fill_balances()
+            t.selection_set(sel[0]); t.see(sel[0])
             refresh_old(); refresh_bill()
             messagebox.showinfo("Edit Client", "Client updated. All old bills now show the new name/number.", parent=win)
         tk.Button(edit_row, text="Save Client", bg=NAVY, fg="white", font=("Segoe UI", 11, "bold"),
                   command=save_edit).pack(side="left", padx=4, ipady=3, ipadx=10)
         t.bind("<<TreeviewSelect>>", fill_edit)
-        tk.Label(win, text="Select a client to edit name/phone. Double-click to see only that client's bills.",
-                 font=("Segoe UI", 10)).pack(pady=(0, 10))
+        tk.Label(win, text="All clients show here, imported customers also (0 bills, 0 balance). "
+                           "Select to edit name/phone. Double-click to see only that client's bills.",
+                 font=("Segoe UI", 10), wraplength=820, justify="center").pack(pady=(0, 10))
         compact_buttons(win)
         def pick(_e):
             sel = t.selection()
@@ -3195,6 +3286,7 @@ def run_app():
                 o_search.delete(0, "end"); o_search.insert(0, vals[0])
                 refresh_old(); win.destroy()
         t.bind("<Double-1>", pick)
+        e_search.focus_set()
 
     tk.Button(btns, text="Client Balances", font=("Segoe UI", 12, "bold"),
               command=client_balances).pack(side="left", padx=3, ipady=4, ipadx=12)
@@ -4189,7 +4281,8 @@ def run_app():
         sup_tree.delete(*sup_tree.get_children())
         q = sup_search.get().strip().lower()
         for sup in db.suppliers():
-            if q and q not in sup["name"].lower() and q not in clean_phone(sup["phone"]):
+            if q and not name_starts_with(sup["name"], q) \
+                    and not prefix_match(clean_phone(sup["phone"]), q):
                 continue
             bal = db.supplier_balance(sup["id"])
             sup_tree.insert("", "end", iid=str(sup["id"]),

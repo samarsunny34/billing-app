@@ -291,7 +291,7 @@ def test_suggestion_exact_match_stays_visible():
     values = ["pen", "pencil", "copy"]
     # Samar's bug: typing full "pen" hid pen, only pencil remained
     assert suggestion_matches(values, "pen") == ["pen", "pencil"]
-    assert suggestion_matches(values, "p") == ["pen", "pencil", "copy"]
+    assert suggestion_matches(values, "p") == ["pen", "pencil"]  # copy: p is mid-word, no match
     assert suggestion_matches(values, "PEN") == ["pen", "pencil"]
     assert suggestion_matches(values, "pencil") == ["pencil"]
     assert suggestion_matches(values, "") == []
@@ -467,4 +467,73 @@ def test_import_bad_file_and_barcode_conflict_change_nothing():
         db.apply_import_products(records,invalid)
         assert db.search_items("copy")[0]["stock"]==10
         assert db.search_items("pen")[0]["stock"]==10
+        db.conn.close()
+
+def test_imported_zero_balance_customers_show_in_balances_and_suggestions():
+    from main import suggestion_matches
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        # existing client with a real bill + balance
+        db.save_bill("BILL-000001","27 Dec 2026","hafiz kanwal","03017344621",
+                     [{"name":"pen","qty":1,"price":100,"purchase":80}],0,0,0)
+        # imported customers: balance 0, no phone, no bills (Pixemsoft case)
+        rec,_=parse_import_rows(
+            [["Customer Name","Phone","Balance"],
+             ["Umair Manzoor","","0"],["Ahmed Ali","","0"],
+             ["Bilal Ahmed","03001234567","5000"]],"customers")
+        db.apply_import_customers(rec)
+        rows=db.client_balances()
+        by_name={r["name"]:r for r in rows}
+        assert len(rows)==4  # ALL clients, imported included
+        assert by_name["Umair Manzoor"]["n"]==0
+        assert by_name["Umair Manzoor"]["remaining"]==0
+        assert by_name["Ahmed Ali"]["n"]==0 and by_name["Ahmed Ali"]["remaining"]==0
+        # OPENING import bill is not counted as a real bill
+        assert by_name["Bilal Ahmed"]["n"]==0 and by_name["Bilal Ahmed"]["remaining"]==5000
+        assert by_name["hafiz kanwal"]["n"]==1 and by_name["hafiz kanwal"]["remaining"]==100
+        # Bill page suggestions include imported customers
+        values=db.client_suggestion_values()
+        assert "Umair Manzoor" in values and "Ahmed Ali" in values
+        assert suggestion_matches(values,"umair")==["Umair Manzoor"]
+        assert suggestion_matches(values,"0300")==["Bilal Ahmed (03001234567)"]
+        # Client Balances search is starts-with too
+        assert [r["name"] for r in db.client_balances("a")]==["Bilal Ahmed","Ahmed Ali"]  # balance first
+        assert db.client_balances("hafiz")[0]["name"]=="hafiz kanwal"
+        db.conn.close()
+
+def test_search_starts_with_not_mid_word():
+    from main import suggestion_matches, name_starts_with
+    # Samar's bug: typing "a" matched hafiz because a is inside the name
+    assert not name_starts_with("hafiz kanwal","a")
+    assert name_starts_with("Ahmed Ali","a")
+    assert name_starts_with("hafiz Ahmed","a")      # second word starts with a
+    assert name_starts_with("hafiz kanwal","kan")
+    assert not name_starts_with("hafiz kanwal","anwal")
+    values=["hafiz kanwal","Ahmed Ali","Ali Raza","Bilal Ahmed"]
+    assert suggestion_matches(values,"a")==["Ahmed Ali","Ali Raza","Bilal Ahmed"]
+    assert suggestion_matches(values,"hafiz")==["hafiz kanwal"]
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        db.save_bill("BILL-000001","27 Dec 2026","hafiz kanwal","03017344621",
+                     [{"name":"pen","qty":1,"price":100,"purchase":80}],0,0,0)
+        db.save_bill("BILL-000002","27 Dec 2026","Ahmed Ali","03001234567",
+                     [{"name":"pen","qty":1,"price":50,"purchase":40}],0,0,0)
+        # Old Bills search "a": no hafiz, only names/words starting with a
+        assert [r["client"] for r in db.search_bills("a")]==["Ahmed Ali"]
+        assert [r["client"] for r in db.search_bills("kan")]==["hafiz kanwal"]
+        # phone prefix works, mid-phone does not
+        assert [r["client"] for r in db.search_bills("03017")]==["hafiz kanwal"]
+        assert db.search_bills("7344621")==[]
+        # client ID + bill number prefix
+        assert [r["bill_no"] for r in db.search_bills("C-0002")]==["BILL-000002"]
+        assert [r["bill_no"] for r in db.search_bills("","BILL-000002")]==["BILL-000002"]
+        assert [r["bill_no"] for r in db.search_bills("","000001")]==["BILL-000001"]
+        assert db.search_bills("","00000x")==[]
+        # Saved Items search starts-with, barcode prefix
+        db.add_item("Ballpoint Pen",10,80,100,barcode="8964001234567")
+        db.add_item("Pencil",10,20,30)
+        assert [r["name"] for r in db.search_items("p")]==["Pencil","Ballpoint Pen"]
+        assert db.search_items("en")==[]          # mid-word en in Pen/Pencil
+        assert [r["name"] for r in db.search_items("8964")]==["Ballpoint Pen"]
+        assert db.search_items("001234567")==[]   # mid-barcode no match
         db.conn.close()
