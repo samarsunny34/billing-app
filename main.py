@@ -223,7 +223,7 @@ class DB:
                 pdf_path TEXT DEFAULT '');
             CREATE TABLE IF NOT EXISTS supplier_bill_items(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, supplier_bill_id INTEGER,
-                name TEXT, qty REAL, purchase REAL, unit TEXT DEFAULT 'Pcs');
+                name TEXT, qty REAL, purchase REAL, sale REAL DEFAULT 0, unit TEXT DEFAULT 'Pcs');
             CREATE TABLE IF NOT EXISTS supplier_payments(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, supplier_id INTEGER,
                 pay_date TEXT, amount REAL, method TEXT DEFAULT 'Cash');
@@ -286,6 +286,9 @@ class DB:
         for r in c.execute("SELECT id,client,phone FROM bills WHERE client_id IS NULL").fetchall():
             cid = self.find_or_create_client(r["client"] or "", r["phone"] or "", commit=False)
             c.execute("UPDATE bills SET client_id=? WHERE id=?", (cid, r["id"]))
+        sbi_cols = [r[1] for r in c.execute("PRAGMA table_info(supplier_bill_items)")]
+        if "sale" not in sbi_cols:
+            c.execute("ALTER TABLE supplier_bill_items ADD COLUMN sale REAL DEFAULT 0")
         for k, v in defaults.items():
             c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
         c.commit()
@@ -1036,19 +1039,64 @@ class DB:
             (supplier_id,)).fetchone()["s"]
         return float(bills) - float(paid)
 
-    def save_supplier_bill(self, supplier_id, bill_no, bill_date, items):
-        """One transaction: stock increases, purchase price updates (new
-        product auto-created), supplier balance increases, bill recorded."""
+    def _clean_supplier_items(self, items):
         clean = []
         for i in items or []:
             name = str(i.get("name") or "").strip()
             qty, price = num(i.get("qty")), num(i.get("purchase", i.get("price", 0)))
+            sale = num(i.get("sale", 0))
             if not name or qty <= 0 or price < 0:
                 raise ValueError("Every bill item needs a name, quantity and purchase price.")
+            if sale and sale < price:
+                raise ValueError("Sale price is less than purchase price.")
             clean.append({"name": name, "qty": qty, "purchase": price,
-                          "unit": i.get("unit") or "Pcs"})
+                          "sale": sale, "unit": i.get("unit") or "Pcs"})
         if not clean:
             raise ValueError("Add at least one item to the supplier bill.")
+        return clean
+
+    def _apply_supplier_items(self, sb_id, clean):
+        for i in clean:
+            self.conn.execute(
+                "INSERT INTO supplier_bill_items(supplier_bill_id,name,qty,purchase,sale,unit)"
+                " VALUES(?,?,?,?,?,?)", (sb_id, i["name"], i["qty"], i["purchase"], i["sale"], i["unit"]))
+            row = self.conn.execute(
+                "SELECT * FROM items WHERE name=? COLLATE NOCASE", (i["name"],)).fetchone()
+            if row:
+                sale = i["sale"] or (row["sale"] if num(row["sale"]) >= i["purchase"] else i["purchase"])
+                self.conn.execute(
+                    "UPDATE items SET stock=stock+?, purchase=?, sale=?, unit=? WHERE id=?",
+                    (i["qty"], i["purchase"], sale, i["unit"], row["id"]))
+            else:
+                self.conn.execute(
+                    "INSERT INTO items(name,stock,purchase,sale,barcode,unit) VALUES(?,?,?,?,?,?)",
+                    (i["name"], i["qty"], i["purchase"], i["sale"] or i["purchase"], "", i["unit"]))
+
+    def _reverse_supplier_bill_stock(self, sb_id, new_items=None):
+        """Check final stock stays >=0 after removing old bill (and adding
+        new_items on edit); raise before changing anything if not."""
+        delta = {}
+        for r in self.supplier_bill_items(sb_id):
+            delta[r["name"].lower()] = delta.get(r["name"].lower(), 0) - float(r["qty"])
+        for i in new_items or []:
+            delta[i["name"].lower()] = delta.get(i["name"].lower(), 0) + i["qty"]
+        for key, d in delta.items():
+            row = self.conn.execute(
+                "SELECT * FROM items WHERE name=? COLLATE NOCASE", (key,)).fetchone()
+            if row and float(row["stock"]) + d < -1e-9:
+                raise ValueError(
+                    f"Stock of '{row['name']}' would go below zero "
+                    f"(only {money(row['stock'])} in stock). "
+                    "Correct the sold quantity first, or edit instead of delete.")
+        for r in self.supplier_bill_items(sb_id):
+            self.conn.execute(
+                "UPDATE items SET stock=stock-? WHERE name=? COLLATE NOCASE",
+                (float(r["qty"]), r["name"]))
+
+    def save_supplier_bill(self, supplier_id, bill_no, bill_date, items):
+        """One transaction: stock increases, purchase/sale price update (new
+        product auto-created), supplier balance increases, bill recorded."""
+        clean = self._clean_supplier_items(items)
         if not self.supplier(supplier_id):
             raise ValueError("Select a supplier first.")
         total = sum(i["qty"] * i["purchase"] for i in clean)
@@ -1058,27 +1106,51 @@ class DB:
                 "INSERT INTO supplier_bills(supplier_id,bill_no,bill_date,total) VALUES(?,?,?,?)",
                 (supplier_id, str(bill_no or "").strip(), bill_date, total))
             sb_id = cur.lastrowid
-            for i in clean:
-                self.conn.execute(
-                    "INSERT INTO supplier_bill_items(supplier_bill_id,name,qty,purchase,unit)"
-                    " VALUES(?,?,?,?,?)", (sb_id, i["name"], i["qty"], i["purchase"], i["unit"]))
-                row = self.conn.execute(
-                    "SELECT * FROM items WHERE name=? COLLATE NOCASE", (i["name"],)).fetchone()
-                if row:
-                    sale = row["sale"] if num(row["sale"]) >= i["purchase"] else i["purchase"]
-                    self.conn.execute(
-                        "UPDATE items SET stock=stock+?, purchase=?, sale=?, unit=? WHERE id=?",
-                        (i["qty"], i["purchase"], sale, i["unit"], row["id"]))
-                else:
-                    self.conn.execute(
-                        "INSERT INTO items(name,stock,purchase,sale,barcode,unit) VALUES(?,?,?,?,?,?)",
-                        (i["name"], i["qty"], i["purchase"], i["purchase"], "", i["unit"]))
+            self._apply_supplier_items(sb_id, clean)
             self.conn.commit()
         except Exception:
             self.conn.rollback()
             raise
         return {"id": sb_id, "total": total, "previous": previous,
                 "balance": previous + total, "items": clean}
+
+    def update_supplier_bill(self, sb_id, bill_no, bill_date, items):
+        """Edit a supplier bill: reverse old stock, apply new items, one
+        transaction; balance recomputes from bills minus payments."""
+        bill = self.conn.execute(
+            "SELECT * FROM supplier_bills WHERE id=?", (sb_id,)).fetchone()
+        if not bill:
+            raise ValueError("Supplier bill not found.")
+        clean = self._clean_supplier_items(items)
+        total = sum(i["qty"] * i["purchase"] for i in clean)
+        previous = self.supplier_balance(bill["supplier_id"]) - float(bill["total"])
+        try:
+            self._reverse_supplier_bill_stock(sb_id, clean)
+            self.conn.execute("DELETE FROM supplier_bill_items WHERE supplier_bill_id=?", (sb_id,))
+            self.conn.execute(
+                "UPDATE supplier_bills SET bill_no=?, bill_date=?, total=? WHERE id=?",
+                (str(bill_no or "").strip(), bill_date, total, sb_id))
+            self._apply_supplier_items(sb_id, clean)
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return {"id": sb_id, "total": total, "previous": previous,
+                "balance": previous + total, "items": clean}
+
+    def delete_supplier_bill(self, sb_id):
+        bill = self.conn.execute(
+            "SELECT * FROM supplier_bills WHERE id=?", (sb_id,)).fetchone()
+        if not bill:
+            raise ValueError("Supplier bill not found.")
+        try:
+            self._reverse_supplier_bill_stock(sb_id)
+            self.conn.execute("DELETE FROM supplier_bill_items WHERE supplier_bill_id=?", (sb_id,))
+            self.conn.execute("DELETE FROM supplier_bills WHERE id=?", (sb_id,))
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
 
     def add_supplier_payment(self, supplier_id, pay_date, amount, method="Cash"):
         if num(amount) <= 0:
@@ -1092,18 +1164,38 @@ class DB:
         self.conn.commit()
         return cur.lastrowid
 
+    def update_supplier_payment(self, payment_id, pay_date, amount, method="Cash"):
+        if num(amount) <= 0:
+            raise ValueError("Write payment amount first.")
+        method = "Online" if str(method or "Cash").strip().lower() in ("bank", "online") else "Cash"
+        cur = self.conn.execute(
+            "UPDATE supplier_payments SET pay_date=?, amount=?, method=? WHERE id=?",
+            (pay_date, num(amount), method, payment_id))
+        if not cur.rowcount:
+            raise ValueError("Payment not found.")
+        self.conn.commit()
+
+    def delete_supplier_payment(self, payment_id):
+        cur = self.conn.execute(
+            "DELETE FROM supplier_payments WHERE id=?", (payment_id,))
+        if not cur.rowcount:
+            raise ValueError("Payment not found.")
+        self.conn.commit()
+
     def supplier_ledger(self, supplier_id):
         rows = []
         for b in self.conn.execute(
                 "SELECT * FROM supplier_bills WHERE supplier_id=?", (supplier_id,)):
             rows.append({"date": b["bill_date"], "kind": "Bill", "id": b["id"],
                          "detail": f"Bill {b['bill_no'] or b['id']} - Goods Received",
-                         "amount": float(b["total"]), "pdf_path": b["pdf_path"] or ""})
+                         "amount": float(b["total"]), "goods": float(b["total"]),
+                         "paid": 0.0, "pdf_path": b["pdf_path"] or ""})
         for pm in self.conn.execute(
                 "SELECT * FROM supplier_payments WHERE supplier_id=?", (supplier_id,)):
             rows.append({"date": pm["pay_date"], "kind": "Payment", "id": pm["id"],
                          "detail": "Payment Paid (%s)" % ("Online" if str(pm["method"] or "Cash").strip().lower() in ("bank", "online") else "Cash"),
-                         "amount": -float(pm["amount"]), "pdf_path": ""})
+                         "amount": -float(pm["amount"]), "goods": 0.0,
+                         "paid": float(pm["amount"]), "pdf_path": ""})
         rows.sort(key=lambda r: (parse_date(r["date"]) or date.min, r["kind"] == "Payment", r["id"]))
         bal = 0.0
         for r in rows:
@@ -3398,20 +3490,20 @@ def run_app():
 
     # ---------------- Suppliers page ----------------
     sup_page = pages["Suppliers"]
-    sup_state = {"sid": None, "items": []}
+    sup_state = {"sid": None, "items": [], "edit_bill_id": None, "edit_payment_id": None}
     # Lists expand to fill the page; Step 3 sits directly below Step 2.
     list_rows = 6
     # Step 1: supplier details + Save beside the fields
     tk.Label(sup_page, text="Step 1: Supplier  —  add new, or select from the list below", bg=GREY_BG, fg=NAVY,
              font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 2))
     row = tk.Frame(sup_page, bg=GREY_BG); row.pack(fill="x")
-    f, sup_name = field(row, "Supplier Name", 28); f.pack(side="left", padx=3)
+    f, sup_name = field(row, "Supplier Name", 24); f.pack(side="left", padx=3)
     f, sup_phone = field(row, "Supplier Phone", 16); f.pack(side="left", padx=3)
-    f, sup_address = field(row, "Supplier Address", 30); f.pack(side="left", padx=3)
+    f, sup_address = field(row, "Supplier Address", 24); f.pack(side="left", padx=3)
     sup_save_btn = tk.Button(row, text="Save Supplier", bg=NAVY, fg="white",
                              font=("Segoe UI", 10, "bold"))
     sup_save_btn.pack(side="left", padx=6, pady=(18, 0), ipady=4, ipadx=14)
-    f, sup_search = field(row, "Search Supplier", 20); f.pack(side="left", padx=(18, 3))
+    f, sup_search = field(row, "Search Supplier", 16); f.pack(side="left", padx=(18, 3))
     sup_search_btn = tk.Button(row, text="Search", bg=NAVY, fg="white",
                                font=("Segoe UI", 8, "bold"))
     sup_search_btn.pack(side="left", padx=3, pady=(18, 0), ipady=1, ipadx=8)
@@ -3440,27 +3532,60 @@ def run_app():
     right = tk.Frame(mid, bg=GREY_BG); right.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
     # Blank heading spacer (same height as "Suppliers" on the left) so
     # both boxes stay equal; Total Payable sits below the ledger instead.
-    tk.Label(right, text="", bg=GREY_BG,
-             font=("Segoe UI", 10, "bold")).pack(fill="x")
+    sup_bal_lbl = tk.Label(right, text="Select a supplier", bg=GREY_BG, fg=NAVY,
+                           font=("Segoe UI", 10, "bold"), anchor="e")
+    sup_bal_lbl.pack(fill="x")
     tf_led = tk.Frame(right, bg=GREY_BG); tf_led.pack(fill="both", expand=True)
-    sup_ledger_tree = tree(tf_led, ["Date", "Detail", "Amount (PKR)", "Balance (PKR)"],
-                           [95, 190, 105, 105], rows=list_rows)
+    sup_ledger_tree = tree(tf_led, ["Date", "Detail", "Goods Amount",
+                                    "Paid Amount", "Balance (PKR)"],
+                           [74, 152, 104, 104, 100], rows=list_rows)
+    sup_ledger_tree.tag_configure("paid", foreground=GREEN)
     led_btns = tk.Frame(right, bg=GREY_BG, height=26); led_btns.pack(fill="x", pady=2)
     led_btns.pack_propagate(False)
-    sup_bal_lbl = tk.Label(led_btns, text="Select a supplier", bg=GREY_BG, fg=NAVY,
-                           font=("Segoe UI", 10, "bold"), anchor="w")
-    sup_bal_lbl.pack(side="left", fill="y")
     sup_wa_led_btn = tk.Button(led_btns, text="WhatsApp Ledger", bg="#1FA855", fg="white",
                                font=("Segoe UI", 8, "bold"))
     sup_wa_led_btn.pack(side="right", padx=(3, 0), ipady=1, ipadx=8)
     sup_pdf_btn = tk.Button(led_btns, text="Open Bill PDF", bg=NAVY, fg="white",
                             font=("Segoe UI", 8, "bold"))
     sup_pdf_btn.pack(side="right", padx=3, ipady=1, ipadx=8)
+    sup_del_led_btn = tk.Button(led_btns, text="Delete Selected", bg=RED, fg="white",
+                                font=("Segoe UI", 8, "bold"))
+    sup_del_led_btn.pack(side="right", padx=3, ipady=1, ipadx=8)
+    sup_edit_led_btn = tk.Button(led_btns, text="Edit Selected", bg=NAVY, fg="white",
+                                 font=("Segoe UI", 8, "bold"))
+    sup_edit_led_btn.pack(side="right", padx=3, ipady=1, ipadx=8)
+    # Inline edit panel: hidden normally so page fit is unchanged; when
+    # editing a payment (or a bill) it appears and the lists shrink.
+    sup_edit_panel = tk.Frame(sup_page, bg=GREY_BG, highlightthickness=1,
+                              highlightbackground=NAVY)
+    sup_edit_title = tk.Label(sup_edit_panel, text="Edit Payment", bg=GREY_BG,
+                              fg=NAVY, font=("Segoe UI", 10, "bold"))
+    sup_edit_title.pack(side="left", padx=6)
+    f, sup_edit_amt = field(sup_edit_panel, "Payment Amount (PKR)", 15)
+    f.configure(bg=GREY_BG); f.pack(side="left", padx=3)
+    f, sup_edit_date = date_field(sup_edit_panel, "Payment Date")
+    f.configure(bg=GREY_BG); f.pack(side="left", padx=3)
+    f = tk.Frame(sup_edit_panel, bg=GREY_BG)
+    tk.Label(f, text="Payment Method", bg=GREY_BG,
+             font=("Segoe UI", 10, "bold")).pack(anchor="w")
+    sup_edit_method = ttk.Combobox(f, values=["Cash", "Online"], state="readonly",
+                                   font=("Segoe UI", 10), width=11)
+    sup_edit_method.set("Cash"); sup_edit_method.pack(ipady=3)
+    f.pack(side="left", padx=3)
+    sup_edit_save_btn = tk.Button(sup_edit_panel, text="Save Changes", bg=GREEN,
+                                  fg="white", font=("Segoe UI", 8, "bold"))
+    sup_edit_save_btn.pack(side="left", padx=6, pady=(18, 0), ipady=1, ipadx=8)
+    sup_edit_cancel_btn = tk.Button(sup_edit_panel, text="Cancel", bg=NAVY,
+                                    fg="white", font=("Segoe UI", 8, "bold"))
+    sup_edit_cancel_btn.pack(side="left", padx=3, pady=(18, 0), ipady=1, ipadx=8)
+    sup_edit_widgets = [w for w in sup_edit_panel.winfo_children()
+                        if w not in (sup_edit_title, sup_edit_cancel_btn)]
     # Step 2 fields follow immediately (heading is in the bar above).
     row = tk.Frame(sup_page, bg=GREY_BG); row.pack(fill="x")
+    sup_step2_row = row
     # Fields share the full row width (Item Name narrower than before), so
     # "+ Add Item" sits immediately beside Unit with no empty gap.
-    for _col, _weight in enumerate((2, 2, 4, 2, 3, 2, 0)):
+    for _col, _weight in enumerate((2, 2, 4, 2, 3, 3, 2, 0)):
         row.columnconfigure(_col, weight=_weight)
     f, sup_bill_no = field(row, "Supplier Bill No", 14); f.grid(row=0, column=0, sticky="ew", padx=3)
     f, sup_bill_date = date_field(row, "Bill Date", value=date.today().strftime("%d-%m-%Y"))
@@ -3469,18 +3594,20 @@ def run_app():
     f, sup_item = field(row, "Item Name", 26); f.grid(row=0, column=2, sticky="ew", padx=3)
     f, sup_qty = field(row, "Qty", 11); f.grid(row=0, column=3, sticky="ew", padx=3)
     f, sup_price = field(row, "Purchase Price (PKR)", 18); f.grid(row=0, column=4, sticky="ew", padx=3)
+    f, sup_sale = field(row, "Sale Price (PKR)", 18); f.grid(row=0, column=5, sticky="ew", padx=3)
     f = tk.Frame(row, bg=GREY_BG)
     tk.Label(f, text="Unit", bg=GREY_BG, font=("Segoe UI", 10, "bold")).pack(anchor="w")
     sup_unit = ttk.Combobox(f, values=["Pcs", "Kg", "Gram", "Mann", "Litre", "Dozen"],
                             state="readonly", font=("Segoe UI", 10), width=9)
     sup_unit.set("Pcs"); sup_unit.pack(fill="x", ipady=3)
-    f.grid(row=0, column=5, sticky="ew", padx=3)
+    f.grid(row=0, column=6, sticky="ew", padx=3)
     sup_add_btn = tk.Button(row, text="+ Add Item", bg=NAVY, fg="white",
                             font=("Segoe UI", 8, "bold"))
-    sup_add_btn.grid(row=0, column=6, padx=(6, 3), pady=(18, 0), ipady=1, ipadx=8)
+    sup_add_btn.grid(row=0, column=7, padx=(6, 3), pady=(18, 0), ipady=1, ipadx=8)
     tf_sitems = tk.Frame(sup_page, bg=GREY_BG); tf_sitems.pack(fill="both", expand=True, pady=2)
-    sup_items_tree = tree(tf_sitems, ["Item Name", "Qty", "Unit", "Purchase Price (PKR)", "Total (PKR)"],
-                          [420, 120, 100, 190, 170], rows=4)
+    sup_items_tree = tree(tf_sitems, ["Item Name", "Qty", "Unit", "Purchase Price (PKR)",
+                                      "Sale Price (PKR)", "Total (PKR)"],
+                          [360, 110, 90, 180, 160, 160], rows=4)
     # Bottom area: Step 3 payment on the left; Bill Total sits in the
     # empty space above the save buttons on the right.
     bottom = tk.Frame(sup_page, bg=GREY_BG); bottom.pack(fill="x", pady=(6, 0))
@@ -3548,8 +3675,11 @@ def run_app():
                            fg=RED if bal > 0 else NAVY)
         for r in db.supplier_ledger(sid):
             sup_ledger_tree.insert("", "end", iid=f"{r['kind']}-{r['id']}",
-                                   values=(fmt_dmy(r["date"]), r["detail"], money(r["amount"]),
-                                           money(r["balance"])))
+                                   values=(fmt_dmy(r["date"]), r["detail"],
+                                           money(r["goods"]) if r["goods"] else "-",
+                                           money(r["paid"]) if r["paid"] else "-",
+                                           money(r["balance"])),
+                                   tags=("paid",) if r["paid"] else ())
 
     def sup_pick(_=None):
         sid = sup_selected_id()
@@ -3579,6 +3709,7 @@ def run_app():
                               (sup_item.get().strip(),)).fetchone()
         if row:
             sup_price.delete(0, "end"); sup_price.insert(0, money(row["purchase"]))
+            sup_sale.delete(0, "end"); sup_sale.insert(0, money(row["sale"]))
             sup_unit.set(row["unit"] or "Pcs")
     attach_suggestions(sup_item,
                        lambda: [r["name"] for r in db.conn.execute("SELECT name FROM items ORDER BY name")],
@@ -3586,15 +3717,19 @@ def run_app():
 
     def sup_add_item():
         name, qty, price = sup_item.get().strip(), num(sup_qty.get()), num(sup_price.get())
+        sale = num(sup_sale.get())
         if not name or qty <= 0:
             sup_msg.config(fg=RED, text="Write item name and quantity first."); return
+        if sale and sale < price:
+            sup_msg.config(fg=RED, text="Sale price is less than purchase price."); return
         sup_state["items"].append({"name": name, "qty": qty, "purchase": price,
-                                   "unit": sup_unit.get() or "Pcs"})
+                                   "sale": sale, "unit": sup_unit.get() or "Pcs"})
         sup_items_tree.insert("", "end", values=(name, money(qty), sup_unit.get(),
-                                                 money(price), money(qty * price)))
+                                                 money(price), money(sale) if sale else "-",
+                                                 money(qty * price)))
         sup_total_lbl.config(text=f"Bill Total: {money(sum(i['qty']*i['purchase'] for i in sup_state['items']))} PKR")
         sup_msg.config(fg=GREEN, text="")
-        for e in (sup_item, sup_qty, sup_price):
+        for e in (sup_item, sup_qty, sup_price, sup_sale):
             e.delete(0, "end")
         sup_item.focus_set()
 
@@ -3619,7 +3754,11 @@ def run_app():
         except ValueError as ex:
             sup_msg.config(fg=RED, text=str(ex)); return
         try:
-            res = db.save_supplier_bill(sid, bill_no, bill_date, sup_state["items"])
+            if sup_state["edit_bill_id"]:
+                res = db.update_supplier_bill(sup_state["edit_bill_id"], bill_no,
+                                              bill_date, sup_state["items"])
+            else:
+                res = db.save_supplier_bill(sid, bill_no, bill_date, sup_state["items"])
         except ValueError as ex:
             sup_msg.config(fg=RED, text=str(ex)); return
         sup = db.supplier(sid)
@@ -3635,6 +3774,7 @@ def run_app():
         sup_items_tree.delete(*sup_items_tree.get_children())
         sup_total_lbl.config(text="Bill Total: 0 PKR")
         sup_msg.config(fg=GREEN, text=f"Supplier bill saved. Stock updated. PDF: {pdf_path}")
+        cancel_sup_edit()
         refresh_suppliers()
         if action == "whatsapp":
             sup_whatsapp_text(sup, bill_no, bill_date, res["items"], res["previous"], res["total"])
@@ -3676,7 +3816,10 @@ def run_app():
         lines = [f"Hello {sup['name']},", f"*{db.get('shop_name', 'My Shop')}* - Supplier Ledger",
                  "----------------"]
         for r in db.supplier_ledger(sid):
-            lines.append(f"{fmt_dmy(r['date'])}  {r['detail']}  {money(r['amount'])} PKR  Balance {money(r['balance'])} PKR")
+            if r["paid"]:
+                lines.append(f"{fmt_dmy(r['date'])}  {r['detail']}  Paid {money(r['paid'])} PKR  Balance {money(r['balance'])} PKR")
+            else:
+                lines.append(f"{fmt_dmy(r['date'])}  {r['detail']}  Goods {money(r['goods'])} PKR  Balance {money(r['balance'])} PKR")
         lines += ["----------------", f"*Total Payable: {money(db.supplier_balance(sid))} PKR*", "Thank you."]
         digits = "".join(ch for ch in str(sup["phone"] or "") if ch.isdigit())
         if digits.startswith("0"):
@@ -3686,12 +3829,127 @@ def run_app():
             return
         webbrowser.open(f"https://wa.me/{digits}?text={urllib.parse.quote(chr(10).join(lines))}")
 
+    def show_sup_edit_panel(title, payment=True):
+        sup_edit_title.config(text=title)
+        for w in sup_edit_widgets:
+            if payment:
+                w.pack(side="left", padx=3)
+            else:
+                w.pack_forget()
+        sup_edit_panel.pack(fill="x", pady=2, before=sup_step2_row)
+
+    def cancel_sup_edit():
+        sup_state["edit_bill_id"] = None
+        sup_state["edit_payment_id"] = None
+        sup_edit_panel.pack_forget()
+        sup_save_bill_btn.config(text="Save Supplier Bill")
+
+    def sup_ledger_selected():
+        sel = sup_ledger_tree.selection()
+        if not sel:
+            sup_msg.config(fg=RED, text="Select a ledger row first.")
+            return None, None
+        kind, rid = str(sel[0]).split("-", 1)
+        return kind, int(rid)
+
+    def edit_sup_ledger():
+        kind, rid = sup_ledger_selected()
+        if not kind:
+            return
+        if kind == "Payment":
+            row = db.conn.execute(
+                "SELECT * FROM supplier_payments WHERE id=?", (rid,)).fetchone()
+            if not row:
+                return
+            sup_state["edit_payment_id"] = rid
+            sup_state["edit_bill_id"] = None
+            sup_edit_amt.delete(0, "end"); sup_edit_amt.insert(0, money(row["amount"]))
+            sup_edit_date.delete(0, "end"); sup_edit_date.insert(0, fmt_dmy(row["pay_date"]))
+            sup_edit_method.set("Online" if str(row["method"] or "Cash").lower() in ("bank", "online") else "Cash")
+            show_sup_edit_panel("Edit Payment", payment=True)
+            sup_edit_amt.focus_set()
+        else:
+            bill = db.conn.execute(
+                "SELECT * FROM supplier_bills WHERE id=?", (rid,)).fetchone()
+            if not bill:
+                return
+            sup_state["edit_bill_id"] = rid
+            sup_state["edit_payment_id"] = None
+            sup_bill_no.delete(0, "end"); sup_bill_no.insert(0, bill["bill_no"] or "")
+            sup_bill_date.delete(0, "end"); sup_bill_date.insert(0, fmt_dmy(bill["bill_date"]))
+            sup_state["items"] = [
+                {"name": r["name"], "qty": float(r["qty"]),
+                 "purchase": float(r["purchase"]),
+                 "sale": float(r["sale"] or 0), "unit": r["unit"] or "Pcs"}
+                for r in db.supplier_bill_items(rid)]
+            sup_items_tree.delete(*sup_items_tree.get_children())
+            for i in sup_state["items"]:
+                sup_items_tree.insert("", "end", values=(
+                    i["name"], money(i["qty"]), i["unit"], money(i["purchase"]),
+                    money(i["sale"]) if i["sale"] else "-",
+                    money(i["qty"] * i["purchase"])))
+            sup_total_lbl.config(
+                text=f"Bill Total: {money(sum(i['qty']*i['purchase'] for i in sup_state['items']))} PKR")
+            sup_save_bill_btn.config(text="Update Supplier Bill")
+            show_sup_edit_panel(
+                f"Editing Bill {bill['bill_no'] or rid} - change items in Step 2, then Update",
+                payment=False)
+            sup_msg.config(fg=NAVY, text="Editing supplier bill. Stock and balance update on save.")
+
+    def save_sup_edit():
+        rid = sup_state["edit_payment_id"]
+        if not rid:
+            return
+        try:
+            db.update_supplier_payment(
+                rid, parse_date_iso(sup_edit_date.get(), True),
+                num(sup_edit_amt.get()), sup_edit_method.get())
+        except ValueError as ex:
+            sup_msg.config(fg=RED, text=str(ex)); return
+        cancel_sup_edit()
+        sup_msg.config(fg=GREEN, text="Payment updated.")
+        refresh_suppliers()
+
+    def delete_sup_ledger():
+        kind, rid = sup_ledger_selected()
+        if not kind:
+            return
+        if kind == "Payment":
+            if not messagebox.askyesno("Delete Payment",
+                                       "Are you sure? This payment will be deleted."):
+                return
+            try:
+                db.delete_supplier_payment(rid)
+            except ValueError as ex:
+                sup_msg.config(fg=RED, text=str(ex)); return
+            sup_msg.config(fg=GREEN, text="Payment deleted.")
+        else:
+            if not messagebox.askyesno(
+                    "Delete Supplier Bill",
+                    "Are you sure? This bill will be deleted and its stock taken back out."):
+                return
+            try:
+                db.delete_supplier_bill(rid)
+            except ValueError as ex:
+                sup_msg.config(fg=RED, text=str(ex)); return
+            if sup_state["edit_bill_id"] == rid:
+                sup_state["items"] = []
+                sup_items_tree.delete(*sup_items_tree.get_children())
+                sup_total_lbl.config(text="Bill Total: 0 PKR")
+            sup_msg.config(fg=GREEN, text="Supplier bill deleted. Stock taken back.")
+        cancel_sup_edit()
+        refresh_suppliers()
+
     sup_save_btn.config(command=save_supplier)
     sup_add_btn.config(command=sup_add_item)
     sup_save_bill_btn.config(command=lambda: save_supplier_bill_ui())
     sup_save_wa_btn.config(command=lambda: save_supplier_bill_ui("whatsapp"))
     sup_pay_btn.config(command=add_supplier_payment_ui)
     sup_pdf_btn.config(command=open_supplier_pdf)
+    sup_edit_led_btn.config(command=edit_sup_ledger)
+    sup_del_led_btn.config(command=delete_sup_ledger)
+    sup_edit_save_btn.config(command=save_sup_edit)
+    sup_edit_cancel_btn.config(command=cancel_sup_edit)
     sup_wa_led_btn.config(command=whatsapp_supplier_ledger)
     # Search button + live typing + Enter all filter the list;
     # empty search box + Search shows all suppliers again.

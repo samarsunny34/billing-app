@@ -296,3 +296,63 @@ def test_suggestion_exact_match_stays_visible():
     assert suggestion_matches(values, "pencil") == ["pencil"]
     assert suggestion_matches(values, "") == []
     assert suggestion_matches(["Ahmed Traders", "ahmed"], "ahmed") == ["ahmed", "Ahmed Traders"]
+
+def test_supplier_ledger_goods_paid_no_minus_and_sale_price():
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        db.add_item("pen",10,80,100)
+        sid=db.add_supplier("sahiwal","","sahiwal")
+        res=db.save_supplier_bill(sid,"1","2026-12-27",[
+            {"name":"pen","qty":100,"purchase":90,"sale":130,"unit":"Pcs"}])
+        assert res["total"]==9000
+        pen=db.search_items("pen")[0]
+        assert pen["stock"]==110 and pen["purchase"]==90 and pen["sale"]==130
+        db.add_supplier_payment(sid,"2026-12-27",3000,"Cash")
+        db.add_supplier_payment(sid,"2026-12-27",1000,"Cash")
+        ledger=db.supplier_ledger(sid)
+        assert ledger[0]["goods"]==9000 and ledger[0]["paid"]==0
+        assert ledger[1]["paid"]==3000 and ledger[1]["goods"]==0
+        assert ledger[-1]["balance"]==5000 and db.supplier_balance(sid)==5000
+        # sale below purchase blocked with exact line, nothing saved
+        try:
+            db.save_supplier_bill(sid,"2","2026-12-27",[
+                {"name":"pen","qty":1,"purchase":90,"sale":50,"unit":"Pcs"}])
+            assert False
+        except ValueError as ex:
+            assert str(ex)=="Sale price is less than purchase price."
+        assert db.supplier_balance(sid)==5000
+        db.conn.close()
+
+def test_supplier_payment_and_bill_edit_delete():
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        sid=db.add_supplier("lahore","","")
+        res=db.save_supplier_bill(sid,"1","2026-12-27",[
+            {"name":"copy","qty":50,"purchase":100,"sale":150,"unit":"Pcs"}])
+        pid=db.add_supplier_payment(sid,"2026-12-27",2000,"Cash")
+        assert db.supplier_balance(sid)==3000
+        # payment edit + delete
+        db.update_supplier_payment(pid,"2026-12-28",2500,"Online")
+        assert db.supplier_balance(sid)==2500
+        assert "Payment Paid (Online)" in db.supplier_ledger(sid)[-1]["detail"]
+        db.delete_supplier_payment(pid)
+        assert db.supplier_balance(sid)==5000
+        # bill edit: qty 50->40, purchase 100->120, sale 150->180
+        db.update_supplier_bill(res["id"],"1","2026-12-27",[
+            {"name":"copy","qty":40,"purchase":120,"sale":180,"unit":"Pcs"}])
+        copy=db.search_items("copy")[0]
+        assert copy["stock"]==40 and copy["purchase"]==120 and copy["sale"]==180
+        assert db.supplier_balance(sid)==4800
+        # sell 35, then delete would take stock negative -> blocked
+        db.conn.execute("UPDATE items SET stock=5 WHERE name='copy'"); db.conn.commit()
+        try:
+            db.delete_supplier_bill(res["id"]); assert False
+        except ValueError as ex:
+            assert "below zero" in str(ex)
+        assert db.supplier_balance(sid)==4800
+        # stock back up: delete reverses stock and balance
+        db.conn.execute("UPDATE items SET stock=40 WHERE name='copy'"); db.conn.commit()
+        db.delete_supplier_bill(res["id"])
+        assert db.search_items("copy")[0]["stock"]==0
+        assert db.supplier_balance(sid)==0 and db.supplier_ledger(sid)==[]
+        db.conn.close()
