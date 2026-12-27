@@ -136,6 +136,32 @@ def suggestion_matches(values, typed, limit=8):
     return (exact + prefix + word)[:limit]
 
 
+def suggestion_nav_index(current, key, count):
+    """Arrow-key navigation in a suggestion dropdown. current is the
+    highlighted row (-1 = none yet). Down moves into / down the list,
+    Up moves back up; both stop at the ends (no wrap). Returns the new
+    highlighted index, or -1 when there is nothing to highlight."""
+    if count <= 0:
+        return -1
+    if key == "Down":
+        return min(current + 1, count - 1)
+    if key == "Up":
+        return max(current - 1, 0) if current >= 0 else -1
+    return current
+
+
+def item_suggestion_label(name, stock):
+    """Item suggestions show every item, even with no stock left, but
+    say so plainly: 'pen (0 stock)'."""
+    return f"{name} (0 stock)" if num(stock) <= 0 else str(name)
+
+
+def strip_stock_label(value):
+    """'pen (0 stock)' -> 'pen' (the real item name for the entry)."""
+    s = str(value or "")
+    return s[:-len(" (0 stock)")] if s.endswith(" (0 stock)") else s
+
+
 def normalize_barcode(code):
     """Scanners type the code then Enter. Keep it as one clean token."""
     return "".join(str(code or "").split()).strip()
@@ -1841,7 +1867,8 @@ def start_sync_server(db_path=DB_PATH, host="0.0.0.0", port=SYNC_PORT):
 
 
 def make_pdf(path, shop, bill, items):
-    """Minimal A5 (half A4) PDF, one page per 28 items. No external libraries."""
+    """Minimal A5 (half A4) PDF, one page per 28 items. No external libraries.
+    Safe 36pt margins on both sides so nothing is cut off when printed."""
     def esc(s):
         return str(s).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
@@ -1872,46 +1899,52 @@ def make_pdf(path, shop, bill, items):
             w = len(str(s)) * size * 0.52
             text((420 - w) / 2, y, s, size, bold)
 
+        def fit(s, max_w, size=10):
+            """Shorten text so it stays inside the safe margins."""
+            s = str(s)
+            max_chars = max(4, int(max_w / (size * 0.55)))
+            return s if len(s) <= max_chars else s[:max_chars - 2].rstrip() + ".."
+
         y = 562
-        center(y, shop.get("shop_name", ""), 17, True); y -= 15
+        center(y, fit(shop.get("shop_name", ""), 348, 17), 17, True); y -= 15
         shop_line = "  |  ".join(x for x in [shop.get("shop_address", ""),
                                              f"Phone: {shop['shop_phone']}" if shop.get("shop_phone") else ""] if x)
         if shop_line:
-            center(y, shop_line, 10, True); y -= 13
-        lines.append(f"0.05 0.28 0.63 RG 2 w 30 {y} m 390 {y} l S"); y -= 16
-        text(30, y, f"Bill No: {bill['bill_no']}" + (f"  (Page {pi+1})" if len(pages) > 1 else ""), 10, True)
-        right(390, y, f"Date: {bill['bill_date']}", 10, True); y -= 14
-        text(30, y, f"Client: {bill['client']}", 10, True)
-        right(390, y, f"Phone: {bill['phone']}", 10, True); y -= 14
+            center(y, fit(shop_line, 348, 10), 10, True); y -= 13
+        lines.append(f"0.05 0.28 0.63 RG 2 w 36 {y} m 384 {y} l S"); y -= 16
+        text(36, y, f"Bill No: {bill['bill_no']}" + (f"  (Page {pi+1})" if len(pages) > 1 else ""), 10, True)
+        right(384, y, f"Date: {bill['bill_date']}", 10, True); y -= 14
+        text(36, y, fit(f"Client: {bill['client']}", 205, 10), 10, True)
+        right(384, y, f"Phone: {bill['phone']}", 10, True); y -= 14
         order_ref = bill.get("order_ref") if isinstance(bill, dict) else None
         if order_ref:
-            text(30, y, f"Order: {order_ref}", 10, True); y -= 14
+            text(36, y, f"Order: {order_ref}", 10, True); y -= 14
         y -= 3
-        text(30, y, "Item", 10, True); text(245, y, "Qty", 10, True)
-        text(305, y, "Price", 10, True); right(390, y, "Total", 10, True); y -= 6
-        lines.append(f"0 g 30 {y} m 390 {y} l S"); y -= 14
+        text(36, y, "Item", 10, True); text(235, y, "Qty", 10, True)
+        right(340, y, "Price", 10, True); right(384, y, "Total", 10, True); y -= 6
+        lines.append(f"0 g 36 {y} m 384 {y} l S"); y -= 14
         for i in page_items:
-            text(30, y, str(i["name"])[:38], 10)
-            text(245, y, f"{money(i['qty'])} {i.get('unit') or 'Pcs'}", 10, True, True)
-            text(305, y, money(i["price"]), 10, True, True)
-            right(390, y, money(num(i["qty"]) * num(i["price"])), 10, True, True)
+            text(36, y, fit(i["name"], 193, 10), 10)
+            text(235, y, f"{money(i['qty'])} {i.get('unit') or 'Pcs'}", 10, True, True)
+            right(340, y, money(i["price"]), 10, True, True)
+            right(384, y, money(num(i["qty"]) * num(i["price"])), 10, True, True)
             y -= 13.5
         if pi == len(pages) - 1:
             y -= 4
-            lines.append(f"0 g 30 {y} m 390 {y} l S"); y -= 16
+            lines.append(f"0 g 36 {y} m 384 {y} l S"); y -= 16
             # Summary in full-width rows, no empty left side.
-            text(30, y, "Previous Balance: ", 9, True)
-            text(118, y, f"+{money(bill['previous'])} PKR", 9, True, True)
-            text(200, y, "Discount: ", 9, True)
-            text(248, y, f"-{money(bill['discount'])} PKR", 9, True, True)
-            right(390, y, f"{money(bill['subtotal'])} PKR", 9, True, True)
-            right(390 - len(f"{money(bill['subtotal'])} PKR") * 9 * 0.52 - 4, y, "Subtotal: ", 9, True); y -= 16
-            text(30, y, "Grand Total: ", 12, True)
-            text(112, y, f"{money(bill['grand'])} PKR", 12, True, True)
-            right(390, y, f"{money(bill['paid'])} PKR", 10, True, True)
-            right(390 - len(f"{money(bill['paid'])} PKR") * 10 * 0.52 - 4, y, "Amount Paid: ", 10, True); y -= 17
-            right(390, y, f"{money(bill['balance'])} PKR", 12, True, True)
-            right(390 - len(f"{money(bill['balance'])} PKR") * 12 * 0.52 - 4, y, "Balance Remaining: ", 12, True); y -= 22
+            text(36, y, "Previous Balance: ", 9, True)
+            text(124, y, f"+{money(bill['previous'])} PKR", 9, True, True)
+            text(195, y, "Discount: ", 9, True)
+            text(242, y, f"-{money(bill['discount'])} PKR", 9, True, True)
+            right(384, y, f"{money(bill['subtotal'])} PKR", 9, True, True)
+            right(384 - len(f"{money(bill['subtotal'])} PKR") * 9 * 0.52 - 4, y, "Subtotal: ", 9, True); y -= 16
+            text(36, y, "Grand Total: ", 12, True)
+            text(118, y, f"{money(bill['grand'])} PKR", 12, True, True)
+            right(384, y, f"{money(bill['paid'])} PKR", 10, True, True)
+            right(384 - len(f"{money(bill['paid'])} PKR") * 10 * 0.52 - 4, y, "Amount Paid: ", 10, True); y -= 17
+            right(384, y, f"{money(bill['balance'])} PKR", 12, True, True)
+            right(384 - len(f"{money(bill['balance'])} PKR") * 12 * 0.52 - 4, y, "Balance Remaining: ", 12, True); y -= 22
             center(y, "Thank you for shopping with us!", 8, True); y -= 11
             center(y, "Software by Samar Sunny - 03052503676", 7, True)
         stream = "\n".join(lines).encode("latin-1", "replace")
@@ -2743,11 +2776,17 @@ def run_app():
 
     # Auto suggestions: list opens by itself while typing, click a name.
     def attach_suggestions(entry, get_values, on_pick, on_enter_fallback=None, after_pick=None):
-        box = {"win": None, "list": None}
+        box = {"win": None, "list": None, "hi": -1}
         def hide():
             if box["win"] is not None:
                 box["win"].destroy(); box["win"] = None; box["list"] = None
-        def show(_=None):
+            box["hi"] = -1
+        def show(event=None):
+            # Arrow / Enter / Escape are handled separately; do not let
+            # their KeyRelease rebuild the list and lose the highlight.
+            if event is not None and getattr(event, "keysym", "") in (
+                    "Down", "Up", "Return", "KP_Enter", "Escape"):
+                return
             typed = entry.get().strip().lower()
             if not typed:
                 hide(); return
@@ -2767,38 +2806,58 @@ def run_app():
             for m in matches:
                 lst.insert("end", m)
             lst.config(height=len(matches))
+            box["hi"] = -1
             x = entry.winfo_rootx(); y = entry.winfo_rooty() + entry.winfo_height()
             box["win"].geometry(f"{entry.winfo_width()}x{len(matches)*26+4}+{x}+{y}")
             box["win"].lift()
+        def choose(idx):
+            value = strip_stock_label(box["list"].get(idx))
+            entry.delete(0, "end"); entry.insert(0, value)
+            hide(); on_pick()
+            if after_pick:
+                after_pick()
         def pick(event=None):
             if not box["list"]:
                 return
             idx = box["list"].nearest(event.y) if event is not None else -1
             sel = (idx,) if idx >= 0 else box["list"].curselection()
             if sel:
-                value = box["list"].get(sel[0])
-                entry.delete(0, "end"); entry.insert(0, value)
-                hide(); on_pick()
+                choose(sel[0])
+        def arrow(key):
+            def handler(_e=None):
+                if box["list"] is None:
+                    show()
+                    if box["list"] is None:
+                        return "break"
+                box["hi"] = suggestion_nav_index(box["hi"], key, box["list"].size())
+                if box["hi"] >= 0:
+                    box["list"].selection_clear(0, "end")
+                    box["list"].selection_set(box["hi"])
+                    box["list"].activate(box["hi"])
+                    box["list"].see(box["hi"])
+                return "break"
+            return handler
         def enter_pick(_e=None):
             if box["list"] is not None and box["list"].size() > 0:
-                value = box["list"].get(0)
-                entry.delete(0, "end"); entry.insert(0, value)
-                hide(); on_pick()
-                if after_pick:
-                    after_pick()
+                # Highlighted row (arrow keys) wins; otherwise first match.
+                choose(box["hi"] if box["hi"] >= 0 else 0)
                 return "break"
             if on_enter_fallback:
                 return on_enter_fallback()
             return "break"
         entry.bind("<Return>", enter_pick)
+        entry.bind("<KP_Enter>", enter_pick)
+        entry.bind("<Down>", arrow("Down"))
+        entry.bind("<Up>", arrow("Up"))
         entry.bind("<KeyRelease>", show, add="+")
-        entry.bind("<Escape>", lambda _e: hide(), add="+")
+        entry.bind("<Escape>", lambda _e: (hide(), "break")[1], add="+")
         entry.bind("<FocusOut>", lambda _e: root.after(600, hide), add="+")
 
     attach_suggestions(client_e, db.client_suggestion_values,
                        auto_previous, after_pick=lambda: item_e.focus_set())
     attach_suggestions(item_e,
-                       lambda: [r["name"] for r in db.conn.execute("SELECT name FROM items ORDER BY name")],
+                       lambda: [item_suggestion_label(r["name"], r["stock"]) for r in
+                                db.conn.execute("SELECT name, stock FROM items ORDER BY name")],
                        fill_price, on_enter_fallback=add_item,
                        after_pick=lambda: qty_e.focus_set())
     phone_e.bind("<FocusOut>", auto_previous)
@@ -2880,7 +2939,7 @@ def run_app():
                 os.system(f'xdg-open "{path}" >/dev/null 2>&1 &')
         except Exception:
             pass
-        messagebox.showinfo("Print Half A4 (A5)", f"Bill PDF created:\n{path}\n\nPrint it with paper size A5 (half of A4).")
+        messagebox.showinfo("Print Half A4 (A5)", f"Bill PDF created:\n{path}\n\nPrint it with paper size A5 (half of A4), scale Actual Size / 100%.")
 
     def bill_text(shop, bill, items):
         lines = [f"Hello {bill['client']},",
@@ -3113,10 +3172,21 @@ def run_app():
               command=lambda: save_item(False)).pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=12)
     tk.Button(row, text="Update Selected Item", font=("Segoe UI", 12),
               command=lambda: save_item(True)).pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=10)
+    def pick_saved_suggestion():
+        row = db.conn.execute("SELECT id FROM items WHERE name=? COLLATE NOCASE",
+                              (s_name.get().strip(),)).fetchone()
+        if row and items_tree.exists(str(row["id"])):
+            items_tree.selection_set(str(row["id"]))
+            load_selected_item()
+    attach_suggestions(s_name,
+                       lambda: [item_suggestion_label(r["name"], r["stock"]) for r in
+                                db.conn.execute("SELECT name, stock FROM items ORDER BY name")],
+                       pick_saved_suggestion,
+                       on_enter_fallback=lambda: (save_item(False), "break")[1])
     s_search.bind("<KeyRelease>", lambda _e: refresh_items())
     s_search.bind("<Return>", lambda _e: refresh_items())
     s_barcode.bind("<Return>", scan_into_saved)
-    for e in (s_name, s_stock, s_purchase, s_sale):
+    for e in (s_stock, s_purchase, s_sale):
         e.bind("<Return>", lambda _e: save_item(False))
     btns = tk.Frame(items_page, bg=GREY_BG); btns.pack(fill="x", pady=6)
     tk.Button(btns, text="Delete Selected Item", font=("Segoe UI", 12),
@@ -3851,7 +3921,7 @@ def run_app():
             db.conn.execute("DELETE FROM expenses WHERE id=?", (sel[0],)); db.conn.commit(); refresh_report()
     tk.Button(erow, text="Add Expense", bg=NAVY, fg="white", font=("Segoe UI", 11, "bold"),
               command=add_expense).pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=12)
-    attach_suggestions(exp_name, expense_names, lambda v: None,
+    attach_suggestions(exp_name, expense_names, lambda: None,
                        after_pick=lambda: exp_amt.focus_set())
     tk.Button(erow, text="Delete Selected", font=("Segoe UI", 11),
               command=delete_expense).pack(side="left", padx=3, pady=(18, 0), ipady=4, ipadx=10)
@@ -4451,7 +4521,8 @@ def run_app():
             sup_sale.delete(0, "end"); sup_sale.insert(0, money(row["sale"]))
             sup_unit.set(row["unit"] or "Pcs")
     attach_suggestions(sup_item,
-                       lambda: [r["name"] for r in db.conn.execute("SELECT name FROM items ORDER BY name")],
+                       lambda: [item_suggestion_label(r["name"], r["stock"]) for r in
+                                db.conn.execute("SELECT name, stock FROM items ORDER BY name")],
                        sup_fill_item, on_enter_fallback=lambda: (sup_add_item(), "break")[1],
                        after_pick=lambda: sup_qty.focus_set())
 

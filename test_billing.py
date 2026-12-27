@@ -613,3 +613,49 @@ def test_supplier_enter_adds_item_and_add_items_button():
     assert 'text="Add Items Into This Bill"' in src
     assert "Select a supplier first, then add items into this bill." in src
     assert "sup_add_items_btn.config(command=sup_add_items_into_bill)" in src
+
+from main import (suggestion_nav_index, item_suggestion_label,
+                  strip_stock_label, suggestion_matches)
+
+def test_suggestion_arrow_navigation():
+    # Down moves into the list, then down; stops at the last row.
+    assert suggestion_nav_index(-1, "Down", 3) == 0
+    assert suggestion_nav_index(0, "Down", 3) == 1
+    assert suggestion_nav_index(2, "Down", 3) == 2
+    # Up moves back; stops at the first row; nothing highlighted stays none.
+    assert suggestion_nav_index(2, "Up", 3) == 1
+    assert suggestion_nav_index(0, "Up", 3) == 0
+    assert suggestion_nav_index(-1, "Up", 3) == -1
+    assert suggestion_nav_index(-1, "Down", 0) == -1
+
+def test_zero_stock_items_still_suggested_with_label():
+    assert item_suggestion_label("pen", 0) == "pen (0 stock)"
+    assert item_suggestion_label("pen", -5) == "pen (0 stock)"
+    assert item_suggestion_label("pen", 12) == "pen"
+    assert strip_stock_label("pen (0 stock)") == "pen"
+    assert strip_stock_label("pen") == "pen"
+    vals = [item_suggestion_label("pen", 0), item_suggestion_label("pencil", 9)]
+    assert suggestion_matches(vals, "pen") == ["pen (0 stock)", "pencil"]
+
+def test_bill_pdf_safe_margins(tmp_path=None):
+    import tempfile, re
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "bill.pdf")
+        make_pdf(p, {"shop_name": "Manzoor Traders",
+                     "shop_address": "Stadium road near church okara",
+                     "shop_phone": "03052503676"},
+                 {"bill_no": "BILL-000006", "bill_date": "27 Dec 2026",
+                  "client": "hafiz kanwal", "phone": "03017344000",
+                  "order_ref": "27-12-M1-004",
+                  "subtotal": 1200, "discount": 0, "previous": 5895,
+                  "grand": 7095, "paid": 0, "balance": 7095},
+                 [{"name": "copy", "qty": 2, "price": 600, "unit": "Pcs"}])
+        data = open(p, "rb").read().decode("latin-1")
+        assert "/MediaBox [0 0 420 595]" in data  # A5 page
+        # Every text x and rule endpoint inside 36..384 safe margins.
+        xs = [float(x) for x in re.findall(r"BT /F\w* [\d.]+ Tf ([\d.]+) [\d.]+ Td", data)]
+        assert xs and min(xs) >= 36
+        rules = [(float(a), float(b)) for a, b in
+                 re.findall(r"([\d.]+) [\d.]+ m ([\d.]+) [\d.]+ l S", data)]
+        assert rules and all(a == 36 and b == 384 for a, b in rules)
+        assert "Previous Balance:" in data and "Balance Remaining:" in data
