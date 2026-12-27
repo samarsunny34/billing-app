@@ -537,3 +537,38 @@ def test_search_starts_with_not_mid_word():
         assert [r["name"] for r in db.search_items("8964")]==["Ballpoint Pen"]
         assert db.search_items("001234567")==[]   # mid-barcode no match
         db.conn.close()
+
+def test_customer_panel_and_exact_click_filter():
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        # two same-name clients, different phones: must never mix
+        db.save_bill("BILL-000001","27 Dec 2026","Ahmed Ali","03001111111",
+                     [{"name":"pen","qty":1,"price":100,"purchase":80}],0,0,0)
+        db.save_bill("BILL-000002","27 Dec 2026","Ahmed Ali","03002222222",
+                     [{"name":"pen","qty":1,"price":50,"purchase":40}],0,0,50)
+        db.save_bill("BILL-000003","27 Dec 2026","hafiz kanwal","03017344621",
+                     [{"name":"pen","qty":1,"price":7095,"purchase":80}],0,0,0)
+        # imported zero-balance + opening-balance customers
+        rec,_=parse_import_rows(
+            [["Customer Name","Phone","Balance"],
+             ["Umair Manzoor","","0"],["Bilal Ahmed","03001234567","5000"]],"customers")
+        db.apply_import_customers(rec)
+        panel=db.customer_panel()
+        by_name={}
+        for r in panel: by_name.setdefault(r["name"],[]).append(r)
+        assert len(panel)==5  # ALL clients incl imported zero balance
+        assert by_name["Umair Manzoor"][0]["remaining"]==0
+        assert by_name["Bilal Ahmed"][0]["remaining"]==5000
+        assert by_name["hafiz kanwal"][0]["remaining"]==7095
+        # panel search starts-with, mid-word no match
+        assert [r["name"] for r in db.customer_panel("a")]==["Bilal Ahmed","Ahmed Ali","Ahmed Ali"]  # balance first
+        assert db.customer_panel("afiz")==[]
+        assert [r["name"] for r in db.customer_panel("umair")]==["Umair Manzoor"]
+        # single-click exact client: only his bills, same name other phone excluded
+        ahmeds=sorted(by_name["Ahmed Ali"],key=lambda r:r["id"])
+        assert [r["bill_no"] for r in db.bills_for_client(ahmeds[0]["id"])]==["BILL-000001"]
+        assert [r["bill_no"] for r in db.bills_for_client(ahmeds[1]["id"])]==["BILL-000002"]
+        # imported opening balance is not a real bill in the filter
+        assert db.bills_for_client(by_name["Bilal Ahmed"][0]["id"])==[]
+        assert db.bills_for_client(by_name["Umair Manzoor"][0]["id"])==[]
+        db.conn.close()

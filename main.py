@@ -829,6 +829,20 @@ class DB:
                                  str(r["name"] or "").lower()))
         return hits
 
+    def customer_panel(self, query=""):
+        """Old Bills side panel: every client (imported zero-balance
+        included) with name + remaining balance, starts-with search.
+        Same rows/order as Client Balances; UI shows 2 columns only."""
+        return self.client_balances(query)
+
+    def bills_for_client(self, client_id):
+        """Exact client's real bills only (panel click filter).
+        Same-name clients with different phones never mix; the
+        OPENING import entry is not a real bill."""
+        return self.conn.execute(
+            "SELECT * FROM bills WHERE client_id=? AND bill_no<>'OPENING'"
+            " ORDER BY id DESC", (int(client_id),)).fetchall()
+
     def client_suggestion_values(self):
         """Bill page client suggestions: every client, imported ones
         included, even with no phone and no bills."""
@@ -2816,6 +2830,7 @@ def run_app():
         state["saved_id"] = bid
         saved_items = list(bill_items)
         clear_bill()
+        refresh_old()  # Old Bills list + Customers panel balance stay current
         if action == "whatsapp" and db.get("save_whatsapp_btn", "1") == "1":
             whatsapp_bill(saved_items, b)
         elif action == "whatsapp":
@@ -3109,21 +3124,83 @@ def run_app():
 
     # ---------------- Old Bills page ----------------
     old_page = pages["Old Bills"]
-    row = tk.Frame(old_page, bg=GREY_BG); row.pack(fill="x")
+    # Approved split: bills left (~68%), Customers panel right (~32%)
+    # with only Customer Name | Balance, like the preview Samar approved.
+    old_page.columnconfigure(0, weight=68, uniform="oldbills")
+    old_page.columnconfigure(1, weight=32, uniform="oldbills")
+    old_page.rowconfigure(0, weight=1)
+    old_left = tk.Frame(old_page, bg=GREY_BG)
+    old_left.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+    cust_panel = tk.Frame(old_page, bg=GREY_BG)
+    cust_panel.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+    row = tk.Frame(old_left, bg=GREY_BG); row.pack(fill="x")
     f, o_search = field(row, "Search Client / Phone"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, o_billno = field(row, "Bill Number"); f.pack(side="left", expand=True, fill="x", padx=3)
-    f, o_from = date_field(row, "From Date"); f.pack(side="left", padx=3)
-    f, o_to = date_field(row, "To Date"); f.pack(side="left", padx=3)
+    f, o_from = date_field(row, "From Date", width=10); f.pack(side="left", padx=3)
+    f, o_to = date_field(row, "To Date", width=10); f.pack(side="left", padx=3)
     o_search_btn = tk.Button(row, text="Search", bg=NAVY, fg="white",
                              font=("Segoe UI", 8, "bold"),
                              command=lambda: refresh_old())
     o_search_btn.pack(side="left", padx=3, pady=(18, 0), ipady=1, ipadx=8)
-    tf_old = tk.Frame(old_page, bg=GREY_BG); tf_old.pack(fill="both", expand=True, pady=8)
-    old_tree = tree(tf_old, ["Bill No", "Date", "Client ID", "Client Name", "Phone", "Grand Total", "Paid", "Balance"],
-                    [150, 130, 110, 240, 180, 160, 140, 140])
+    tf_old = tk.Frame(old_left, bg=GREY_BG); tf_old.pack(fill="both", expand=True, pady=8)
+    old_tree = tree(tf_old, ["Bill No", "Date", "Client Name", "Phone", "Grand Total", "Paid", "Balance"],
+                    [105, 82, 130, 105, 82, 62, 72], rows=24)
+    old_tree.column("Client Name", anchor="w")
+    old_tree.column("Grand Total", anchor="e")
+    old_tree.column("Paid", anchor="e")
+    old_tree.column("Balance", anchor="e")
     old_tree.tag_configure("due", foreground=RED)
-    pending_lbl = tk.Label(old_page, text="", bg=GREY_BG, fg=RED, font=("Segoe UI", 12, "bold"))
+    pending_lbl = tk.Label(old_left, text="", bg=GREY_BG, fg=RED, font=("Segoe UI", 12, "bold"))
     pending_lbl.pack(anchor="e")
+
+    cust_head = tk.Label(cust_panel, text="Customers (0)", bg=GREY_BG, fg=NAVY,
+                         font=("Segoe UI", 13, "bold"), anchor="w")
+    cust_head.pack(fill="x", pady=(2, 4))
+    cust_row = tk.Frame(cust_panel, bg=GREY_BG); cust_row.pack(fill="x")
+    cust_search = tk.Entry(cust_row, font=("Segoe UI", 10))
+    cust_search.pack(side="left", expand=True, fill="x", padx=(0, 3), ipady=3)
+    cust_search_btn = tk.Button(cust_row, text="Search", bg=NAVY, fg="white",
+                                font=("Segoe UI", 8, "bold"),
+                                command=lambda: refresh_customers())
+    cust_search_btn.pack(side="left", ipady=1, ipadx=8)
+    tf_cust = tk.Frame(cust_panel, bg=GREY_BG); tf_cust.pack(fill="both", expand=True, pady=8)
+    cust_tree = tree(tf_cust, ["Customer Name", "Balance"], [215, 90], rows=24)
+    cust_tree.column("Customer Name", anchor="w")
+    cust_tree.column("Balance", anchor="e")
+    cust_tree.tag_configure("due", foreground=RED)
+    tk.Label(cust_panel, bg=GREY_BG, fg="#666666", font=("Segoe UI", 8),
+             text="Click a customer to see only his bills on the left.",
+             wraplength=300, justify="left", anchor="w").pack(fill="x", pady=(0, 4))
+    old_filter = {"client_id": None}
+
+    def refresh_customers():
+        sel = cust_tree.selection()
+        keep = sel[0] if sel else None
+        total = db.conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0]
+        cust_head.config(text=f"Customers ({total})")
+        cust_tree.delete(*cust_tree.get_children())
+        for r in db.customer_panel(cust_search.get()):
+            rem = r["remaining"] or 0
+            cust_tree.insert("", "end", iid=str(r["id"]),
+                             values=(r["name"], money(rem)),
+                             tags=("due",) if rem > 0 else ())
+        if keep and cust_tree.exists(keep):
+            cust_tree.selection_set(keep); cust_tree.see(keep)
+
+    def cust_click(_e=None):
+        # SINGLE click (Samar): show this customer's bills on the left.
+        sel = cust_tree.selection()
+        if not sel or old_filter["client_id"] == int(sel[0]):
+            return  # already filtered; also stops refresh loop
+        old_filter["client_id"] = int(sel[0])
+        vals = cust_tree.item(sel[0], "values")
+        o_search.delete(0, "end"); o_search.insert(0, vals[0])
+        refresh_old()
+
+    cust_tree.bind("<<TreeviewSelect>>", cust_click)
+    cust_tree.bind("<Double-1>", cust_click)
+    cust_search.bind("<KeyRelease>", lambda _e: refresh_customers())
+    cust_search.bind("<Return>", lambda _e: refresh_customers())
 
     def refresh_old():
         old_tree.delete(*old_tree.get_children())
@@ -3131,21 +3208,32 @@ def run_app():
             frm, to = parse_date_iso(o_from.get()), parse_date_iso(o_to.get())
         except ValueError:
             frm = to = ""
-        rows = db.search_bills(o_search.get(), o_billno.get())
+        if old_filter["client_id"]:
+            rows = db.bills_for_client(old_filter["client_id"])
+            bn = o_billno.get().strip().lower()
+            if bn:
+                rows = [r for r in rows if str(r["bill_no"]).lower().startswith(bn)
+                        or str(r["bill_no"]).lower().split("-", 1)[-1].startswith(bn)]
+        else:
+            rows = db.search_bills(o_search.get(), o_billno.get())
         if frm or to:
             rows = [r for r in rows if (not frm or bill_date_iso(r["bill_date"]) >= frm)
                     and (not to or bill_date_iso(r["bill_date"]) <= to)]
         total_pending = latest_pending([dict(r) for r in rows])
         for r in rows:
             old_tree.insert("", "end", iid=str(r["id"]),
-                            values=(r["bill_no"], r["bill_date"], db.client_code(r["client_id"]), r["client"], r["phone"],
+                            values=(r["bill_no"], r["bill_date"], r["client"], r["phone"],
                                     money(r["grand"]), money(r["paid"]),
                                     money(r["balance"]) if r["balance"] else "—"),
                             tags=("due",) if r["balance"] > 0 else ())
         pending_lbl.config(text=f"Total pending: {money(total_pending)} PKR")
+        refresh_customers()
 
-    o_search.bind("<KeyRelease>", lambda _e: refresh_old())
-    o_search.bind("<Return>", lambda _e: refresh_old())
+    def o_search_typed(_e=None):
+        old_filter["client_id"] = None
+        refresh_old()
+    o_search.bind("<KeyRelease>", o_search_typed)
+    o_search.bind("<Return>", o_search_typed)
     o_billno.bind("<KeyRelease>", lambda _e: refresh_old())
     o_billno.bind("<Return>", lambda _e: refresh_old())
     o_from.bind("<KeyRelease>", lambda _e: refresh_old())
@@ -3177,7 +3265,7 @@ def run_app():
         page_lbl.config(text=f"Page {state['page']}")
         refresh_bill(); show("Bill")
 
-    btns = tk.Frame(old_page, bg=GREY_BG); btns.pack(fill="x", pady=6)
+    btns = tk.Frame(old_left, bg=GREY_BG); btns.pack(fill="x", pady=6)
     tk.Button(btns, text="Open Selected Bill", bg=NAVY, fg="white", font=("Segoe UI", 12, "bold"),
               command=open_old).pack(side="left", padx=3, ipady=4, ipadx=12)
     def whatsapp_old():
@@ -3283,7 +3371,8 @@ def run_app():
             sel = t.selection()
             if sel:
                 vals = t.item(sel[0], "values")
-                o_search.delete(0, "end"); o_search.insert(0, vals[0])
+                old_filter["client_id"] = int(sel[0])
+                o_search.delete(0, "end"); o_search.insert(0, vals[1])
                 refresh_old(); win.destroy()
         t.bind("<Double-1>", pick)
         e_search.focus_set()
@@ -4664,7 +4753,8 @@ def run_app():
         for _n, _b in nav_btns.items():
             _b.set_selected(_n == current_page["name"])
         try:
-            old_tree.tag_configure("due", foreground="white" if dark else "black")
+            old_tree.tag_configure("due", foreground="#ff8a80" if dark else RED)
+            cust_tree.tag_configure("due", foreground="#ff8a80" if dark else RED)
         except Exception:
             pass
         style.map("TCombobox", fieldbackground=[("readonly", field_bg)],
