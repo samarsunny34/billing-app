@@ -639,14 +639,81 @@ def test_http_hello_endpoint_returns_shop_clients_items():
 
 
 def test_qr_matrix_and_pairing_url():
-    from main import pairing_url, qr_matrix
+    from main import deep_link_url, pairing_url, qr_matrix
+    # QR payload is plain http - phone Cameras ignore billing:// QRs.
     url = pairing_url("192.168.100.205", "751488", "Manzoor Traders")
-    assert url.startswith("billing://pair?ip=192.168.100.205")
-    assert "code=751488" in url and "shop=Manzoor+Traders" in url
+    assert url == ("http://192.168.100.205:8765/pair"
+                   "?code=751488&shop=Manzoor+Traders")
+    assert not url.startswith("billing://")
+    # Deep link lives only on the /pair page Connect button.
+    link = deep_link_url("192.168.100.205", "751488", "Manzoor Traders")
+    assert link.startswith("billing://pair?ip=192.168.100.205")
+    assert "code=751488" in link and "shop=Manzoor+Traders" in link
     m = qr_matrix(url)
     assert len(m) == len(m[0]) and len(m) >= 21
     assert m[0][:7] == [1, 1, 1, 1, 1, 1, 1]  # finder top row
     assert qr_matrix("HELLO") != qr_matrix("HELLO!")
+
+
+def test_pair_page_connect_button_and_old_qr():
+    from main import pair_page_html
+    page = pair_page_html("192.168.42.55", "751488", "Manzoor Traders")
+    assert ">Connect</a>" in page
+    assert "billing://pair?ip=192.168.42.55" in page
+    assert "code=751488" in page
+    assert "window.location.href" in page  # auto-redirect attempt
+    # JS redirect URL must carry real & separators, not &amp;
+    assert "&code=751488" in page.split("window.location.href")[1]
+    assert "Manzoor Traders" in page
+    old = pair_page_html("192.168.42.55", "000000", "Shop", valid=False)
+    assert ">Connect</a>" not in old and "billing://" not in old
+    assert "purana" in old
+    # Shop name is escaped, never raw HTML.
+    xss = pair_page_html("192.168.1.2", "751488", "<b>Shop</b>")
+    assert "<b>Shop</b>" not in xss and "&lt;b&gt;" in xss
+
+
+def test_http_pair_endpoint_serves_connect_page():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "t.db")
+        db = DB(path)
+        db.set("shop_name", "Manzoor Traders")
+        code = db.pairing_code()
+        db.conn.close()
+        server, thread = start_sync_server(path, host="127.0.0.1", port=0)
+        server.daemon_threads = False
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            with urllib.request.urlopen(
+                    base + f"/pair?code={code}&shop=X", timeout=5) as r:
+                assert r.status == 200
+                assert "text/html" in r.headers["Content-Type"]
+                page = r.read().decode()
+            assert ">Connect</a>" in page
+            # Host header IP (the one phone reached) goes in deep link.
+            assert "billing://pair?ip=127.0.0.1" in page
+            assert f"code={code}" in page
+            with urllib.request.urlopen(
+                    base + "/pair?code=wrong", timeout=5) as r:
+                page = r.read().decode()
+            assert ">Connect</a>" not in page and "purana" in page
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+
+def test_local_ips_wifi_wire_choice():
+    from main import _ip_kind, local_ips
+    ips = local_ips(["192.168.100.205", "192.168.42.55",
+                     "192.168.100.205", "127.0.0.1", "169.254.1.1",
+                     "10.0.0.5", "bad"])
+    assert ips[0] == "192.168.100.205"          # default route first
+    assert "192.168.42.55" in ips and "10.0.0.5" in ips
+    assert "127.0.0.1" not in ips and len(ips) == len(set(ips))
+    assert _ip_kind("192.168.42.55") == "Wire"   # USB tethering
+    assert _ip_kind("172.20.10.3") == "Wire"
+    assert _ip_kind("192.168.100.205") == "WiFi"
 
 
 def test_firewall_rule_once_and_elevate():
@@ -689,4 +756,5 @@ def test_phone_orders_hides_ip_and_pairing_code():
     assert 'text="New Code"' not in src
     assert "po_code_lbl" not in src
     assert 'info.config(text=shop)' in src
+    assert "_ip_kind(addr)" in src and "local_ips()" in src
     assert 'sync_state["text"] = "Sync server: On"' in src

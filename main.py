@@ -2327,13 +2327,116 @@ def qr_matrix(text):
     return best
 
 
-def pairing_url(ip, code, shop="", port=8765):
-    """Deep link the phone camera opens in Billing Mobile.
-    Host is fixed 'pair' (Android intent filter); IP travels in query
-    because Flet route drops the host."""
+def deep_link_url(ip, code, shop="", port=8765):
+    """billing:// link that opens Billing Mobile. Host is fixed 'pair'
+    (Android intent filter); IP travels in query because Flet route
+    drops the host. Phone Cameras ignore custom-scheme QR codes, so
+    this link is only used on the /pair web page button."""
     q = urllib.parse.urlencode(
         {"ip": ip, "port": port, "code": code, "shop": shop or ""})
     return f"billing://pair?{q}"
+
+
+def pairing_url(ip, code, shop="", port=8765):
+    """QR payload: plain http URL every phone Camera recognises.
+    Scanning opens this PC's /pair page in the phone browser; the big
+    Connect button there deep-links into Billing Mobile."""
+    q = urllib.parse.urlencode({"code": code, "shop": shop or ""})
+    return f"http://{ip}:{port}/pair?{q}"
+
+
+def pair_page_html(ip, code, shop="", port=8765, valid=True):
+    """Simple phone page served at GET /pair. Big Connect button +
+    auto-redirect attempt into Billing Mobile (billing:// deep link).
+    No registration happens on the web page itself: the app registers
+    with the pairing code and the owner still approves on the PC."""
+    import html as _html
+    shop_e = _html.escape(shop or "Billing App")
+    if not valid:
+        body = ("<h1>Ye QR purana hai</h1>"
+                "<p>PC par Phone Orders mein <b>Show QR Code</b> dabao "
+                "aur naya QR scan karo.</p>")
+        script = ""
+    else:
+        link = _html.escape(deep_link_url(ip, code, shop, port),
+                            quote=True)
+        body = (f"<h1>{shop_e}</h1>"
+                "<p>Phone connect karne ke liye neeche wala button "
+                "dabao.</p>"
+                f'<a class="btn" href="{link}">Connect</a>'
+                "<p class='small'>Billing Mobile app khulegi. PC par "
+                "owner Approve karega, phir clients/items aa "
+                "jayenge.</p>")
+        # Auto-open attempt; many browsers need a tap for custom
+        # schemes, so the big button above is the reliable route.
+        raw_link = deep_link_url(ip, code, shop, port)
+        script = ("<script>setTimeout(function(){"
+                  f"window.location.href={json.dumps(raw_link)};"
+                  "},600);</script>")
+    return ("<!doctype html><html><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,"
+            "initial-scale=1'><title>Connect Phone</title><style>"
+            "body{font-family:sans-serif;margin:0;padding:32px 20px;"
+            "text-align:center;color:#10243e;background:#f4f7fb}"
+            "h1{font-size:26px;margin:12px 0}p{font-size:17px;"
+            "line-height:1.5}.btn{display:block;margin:28px auto;"
+            "max-width:320px;padding:20px;font-size:24px;font-weight:700;"
+            "color:#fff;background:#2e7d32;border-radius:10px;"
+            "text-decoration:none}.small{font-size:14px;color:#555}"
+            "</style></head><body>" + body + script +
+            "</body></html>")
+
+
+def _ip_kind(ip):
+    """Guess label for QR window IP buttons. USB tethering usually
+    gives the PC a 192.168.42.x (Android) or 172.20.10.x address;
+    Windows hotspot is 192.168.137.1. Everything else = WiFi/LAN."""
+    if ip.startswith("192.168.42.") or ip.startswith("172.20.10.") \
+            or ip == "192.168.137.1":
+        return "Wire"
+    return "WiFi"
+
+
+def local_ips(candidates=None):
+    """All usable IPv4 addresses of this PC, best first: the default
+    route IP (local_ip) first, then private LAN addresses. The QR
+    window offers each as a small WiFi/Wire button so a USB-tethered
+    phone can scan a QR carrying the wire-network IP."""
+    found = []
+    if candidates is None:
+        candidates = [local_ip()]
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None,
+                                           socket.AF_INET):
+                candidates.append(info[4][0])
+        except OSError:
+            pass
+    for ip in candidates:
+        ip = str(ip or "").strip()
+        if not ip or ip in found:
+            continue
+        parts = ip.split(".")
+        if len(parts) != 4 or not all(x.isdigit() for x in parts):
+            continue
+        if ip.startswith(("127.", "169.254.", "0.")):
+            continue
+        found.append(ip)
+    def rank(ip):
+        if ip.startswith("192.168."):
+            return 0
+        if ip.startswith("10."):
+            return 1
+        if ip.startswith("172."):
+            try:
+                return 2 if 16 <= int(ip.split(".")[1]) <= 31 else 4
+            except ValueError:
+                return 4
+        return 3
+    # Keep default-route IP first, sort the rest private-first.
+    if found:
+        head, tail = found[:1], sorted(found[1:], key=rank)
+        found = head + tail
+    return found or ["127.0.0.1"]
 
 
 def ensure_firewall_rule(db=None, platform=None, frozen=None, runner=None,
@@ -2414,12 +2517,34 @@ class _SyncHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_html(self, status, text):
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _handle(self, method):
         db = DB(self.server.db_path)  # own connection per request/thread
         try:
             parsed = urllib.parse.urlparse(self.path)
             query = urllib.parse.parse_qs(parsed.query)
-            if method == "GET" and parsed.path == "/api/health":
+            if method == "GET" and parsed.path == "/pair":
+                # QR scan lands here (plain http, every Camera opens
+                # it). The IP the phone actually reached us on is in
+                # the Host header - that is the reachable WiFi/Wire
+                # IP, so the Connect deep link carries exactly that.
+                code = (query.get("code") or [""])[0].strip()
+                host = (self.headers.get("Host") or "").split(":")[0]
+                ip = host or local_ip()
+                shop = db.get("shop_name", "") or ""
+                valid = bool(code) and hmac.compare_digest(
+                    code, db.pairing_code())
+                self._send_html(200, pair_page_html(
+                    ip, code, shop, SYNC_PORT, valid=valid))
+            elif method == "GET" and parsed.path == "/api/health":
                 self._send(200, {"ok": True,
                                  "shop_name": db.get("shop_name", "My Shop")})
             elif method == "GET" and parsed.path in ("/api/catalog", "/api/hello"):
@@ -4355,16 +4480,24 @@ def run_app():
         win.transient(root)
         tk.Label(win, text="Phone camera se ye QR scan karo",
                  font=("Segoe UI", 14, "bold"), fg=NAVY).pack(pady=(12, 2))
-        tk.Label(win, text="Billing Mobile app khul jayegi aur phone "
-                           "connect ho jayega.\nPhone aur PC ek hi WiFi par hon.",
+        tk.Label(win, text="Scan karne se phone mein page khulega, "
+                           "wahan Connect dabao.\nWiFi band ho to Wire "
+                           "wala button chuno (USB tethering ON karke).",
                  font=("Segoe UI", 10), justify="center").pack(pady=2)
         canvas = tk.Canvas(win, bg="white", highlightthickness=0)
         canvas.pack(padx=16, pady=8)
         info = tk.Label(win, font=("Segoe UI", 10), fg="#555555")
         info.pack(pady=2)
+        ip_row = tk.Frame(win); ip_row.pack(pady=2)
+        ips = local_ips()
+        chosen = {"ip": ips[0]}
+        ip_btns = {}
 
         def draw():
-            ip = local_ip()
+            ip = chosen["ip"]
+            for addr, btn in ip_btns.items():
+                btn.config(bg="#2e7d32" if addr == ip else "white",
+                           fg="white" if addr == ip else "black")
             code = db.pairing_code()
             shop = db.get("shop_name", "") or ""
             url = pairing_url(ip, code, shop, SYNC_PORT)
@@ -4381,6 +4514,13 @@ def run_app():
                             x0, y0, x0 + scale, y0 + scale,
                             fill="black", outline="black")
             info.config(text=shop)
+        for addr in ips:
+            btn = tk.Button(ip_row, text=f"{_ip_kind(addr)} {addr}",
+                            font=("Segoe UI", 8, "bold"),
+                            command=lambda a=addr: (chosen.update(ip=a),
+                                                    draw()))
+            btn.pack(side="left", padx=3, ipadx=6, ipady=2)
+            ip_btns[addr] = btn
         draw()
         btns = tk.Frame(win); btns.pack(pady=(4, 12))
         tk.Button(btns, text="New QR", bg=NAVY, fg="white",
