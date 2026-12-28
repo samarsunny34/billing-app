@@ -256,6 +256,8 @@ _CUSTOMER_ALIASES = {
     "name": ("customername", "clientname", "customer", "client", "name"),
     "phone": ("phone", "mobile", "phoneno", "phonenumber", "mobileno",
               "mobilenumber", "contact", "contactno", "telephone"),
+    "address": ("address", "customeraddress", "clientaddress", "addr",
+                "homeaddress", "location"),
     "balance": ("balance", "openingbalance", "due", "dues", "remaining",
                 "remainingbalance", "amountdue", "previousbalance",
                 "openingdues", "creditbalance", "udhar"),
@@ -501,6 +503,7 @@ def parse_import_rows(rows, kind):
                 balance = _parse_number(cell(row, "balance")) or 0
                 records.append({"name": name,
                                 "phone": _clean_phone(cell(row, "phone")),
+                                "address": str(cell(row, "address") or "").strip(),
                                 "balance": balance})
         except (ValueError, TypeError):
             invalid += 1
@@ -531,7 +534,8 @@ class DB:
                 client TEXT, phone TEXT, subtotal REAL, discount REAL, previous REAL,
                 grand REAL, paid REAL, balance REAL);
             CREATE TABLE IF NOT EXISTS clients(
-                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT COLLATE NOCASE, phone TEXT);
+                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT COLLATE NOCASE, phone TEXT,
+                address TEXT DEFAULT '');
             CREATE TABLE IF NOT EXISTS expenses(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, exp_date TEXT,
                 name TEXT, amount REAL);
@@ -582,6 +586,12 @@ class DB:
             "pin_salt": "", "pin_hash": "",
             "recovery_salt": "", "recovery_hash": "",
         }
+        # Migration: old databases have no client address. Add it in
+        # place so every saved client/bill/balance is preserved.
+        client_cols = [r[1] for r in c.execute("PRAGMA table_info(clients)")]
+        if "address" not in client_cols:
+            c.execute("ALTER TABLE clients ADD COLUMN address TEXT DEFAULT ''")
+        c.execute("UPDATE clients SET address='' WHERE address IS NULL")
         # Migration: old databases (beside the old exe) have no barcode
         # column. Add it in place so every saved item/bill is preserved.
         item_cols = [r[1] for r in c.execute("PRAGMA table_info(items)")]
@@ -782,21 +792,29 @@ class DB:
                 (client.strip(),)).fetchone()
         return None
 
-    def find_or_create_client(self, client="", phone="", commit=True):
+    def find_or_create_client(self, client="", phone="", commit=True, address=""):
+        phone = str(phone or "")
+        address = str(address or "").strip()
         row = self.find_client(client, phone)
         if row:
             if phone.strip() and not (row["phone"] or "").strip():
                 self.conn.execute("UPDATE clients SET phone=? WHERE id=?", (phone.strip(), row["id"]))
+            if address and not (row["address"] or "").strip():
+                self.conn.execute("UPDATE clients SET address=? WHERE id=?",
+                                  (address, row["id"]))
             if commit:
                 self.conn.commit()
             return row["id"]
-        cur = self.conn.execute("INSERT INTO clients(name,phone) VALUES(?,?)",
-                                (client.strip() or "Walk-in Client", phone.strip()))
+        cur = self.conn.execute("INSERT INTO clients(name,phone,address) VALUES(?,?,?)",
+                                (str(client or "").strip() or "Walk-in Client",
+                                 phone.strip(), address))
         if commit:
             self.conn.commit()
         return cur.lastrowid
 
-    def update_client(self, client_id, name, phone):
+    def update_client(self, client_id, name, phone, address=None):
+        # address=None keeps the saved address (old callers); the Edit
+        # Client window passes the field text, so clearing it saves ''.
         name, phone = str(name or "").strip(), str(phone or "").strip()
         if not name:
             raise ValueError("Write client name first.")
@@ -807,13 +825,22 @@ class DB:
             if other is not None:
                 raise ValueError(f"This phone number already belongs to {other['name']} "
                                  f"({self.client_code(other['id'])}).")
-        self.conn.execute("UPDATE clients SET name=?, phone=? WHERE id=?", (name, phone, client_id))
+        if address is None:
+            self.conn.execute("UPDATE clients SET name=?, phone=? WHERE id=?",
+                              (name, phone, client_id))
+        else:
+            self.conn.execute(
+                "UPDATE clients SET name=?, phone=?, address=? WHERE id=?",
+                (name, phone, str(address).strip(), client_id))
         self.conn.execute("UPDATE bills SET client=?, phone=? WHERE client_id=?", (name, phone, client_id))
         self.conn.commit()
 
     def search_bills(self, query="", bill_no=""):
         q, bn = str(query or "").strip(), str(bill_no or "").strip()
-        rows = self.conn.execute("SELECT * FROM bills ORDER BY id DESC").fetchall()
+        rows = self.conn.execute(
+            "SELECT b.*, COALESCE(c.address,'') AS client_address"
+            " FROM bills b LEFT JOIN clients c ON c.id=b.client_id"
+            " ORDER BY b.id DESC").fetchall()
         def bill_no_hit(value, typed):
             # 'BILL-000' or just the number part '000' both work
             v = str(value or "").strip().lower()
@@ -822,6 +849,7 @@ class DB:
         for r in rows:
             if q and not (name_starts_with(r["client"], q)
                           or prefix_match(r["phone"], q)
+                          or name_starts_with(r["client_address"], q)
                           or prefix_match(self.client_code(r["client_id"]), q)):
                 continue
             if bn and not bill_no_hit(r["bill_no"], bn):
@@ -836,29 +864,33 @@ class DB:
         """ALL clients, including imported customers with no bills yet
         (Total Bills 0, Total Remaining 0). LEFT JOIN from clients, so
         a client row alone is enough; OPENING import bills are not
-        counted as real bills. Optional starts-with search."""
+        counted as real bills. Optional starts-with search on name
+        (or any name word), phone, address (or any address word) and
+        client code. Always balance descending, then name."""
         rows = self.conn.execute(
-            "SELECT c.id, c.name, c.phone,"
+            "SELECT c.id, c.name, c.phone, COALESCE(c.address,'') AS address,"
             " (SELECT COUNT(*) FROM bills WHERE client_id=c.id"
             "   AND bill_no<>'OPENING') AS n,"
             " COALESCE((SELECT balance FROM bills WHERE client_id=c.id"
             "   ORDER BY id DESC LIMIT 1), 0) AS remaining"
-            " FROM clients c ORDER BY remaining DESC, c.name COLLATE NOCASE").fetchall()
+            " FROM clients c ORDER BY remaining DESC, c.name COLLATE NOCASE,"
+            " c.id").fetchall()
         q = str(query or "").strip()
         if not q:
             return rows
         hits = [r for r in rows if name_starts_with(r["name"], q)
                 or prefix_match(r["phone"], q)
+                or name_starts_with(r["address"], q)
                 or prefix_match(self.client_code(r["id"]), q)]
-        hits.sort(key=lambda r: (0 if str(r["name"] or "").strip().lower() == q.lower()
-                                 else 1, -float(r["remaining"] or 0),
-                                 str(r["name"] or "").lower()))
+        hits.sort(key=lambda r: (-float(r["remaining"] or 0),
+                                 str(r["name"] or "").lower(), int(r["id"])))
         return hits
 
     def customer_panel(self, query=""):
         """Old Bills side panel: every client (imported zero-balance
-        included) with name + remaining balance, starts-with search.
-        Same rows/order as Client Balances; UI shows 2 columns only."""
+        included) with name, address + remaining balance, starts-with
+        search on name/phone/address. Balance descending, then name.
+        UI shows 2 columns only (address under the name)."""
         return self.client_balances(query)
 
     def bills_for_client(self, client_id):
@@ -1069,20 +1101,23 @@ class DB:
             for rec in deduped:
                 name = rec["name"].strip()
                 phone = _clean_phone(rec.get("phone", ""))
+                address = str(rec.get("address") or "").strip()
                 match = self._match_customer(rec)
                 if match is not None:
                     client_id = int(match["id"])
+                    # Empty imported phone/address never wipes saved data.
                     self.conn.execute(
-                        "UPDATE clients SET name=?,phone=? WHERE id=?",
-                        (name, phone or (match["phone"] or ""), client_id))
+                        "UPDATE clients SET name=?,phone=?,address=? WHERE id=?",
+                        (name, phone or (match["phone"] or ""),
+                         address or (match["address"] or ""), client_id))
                     self.conn.execute(
                         "UPDATE bills SET client=?,phone=? WHERE client_id=?",
                         (name, phone or (match["phone"] or ""), client_id))
                     phone = phone or (match["phone"] or "")
                 else:
                     cur = self.conn.execute(
-                        "INSERT INTO clients(name,phone) VALUES(?,?)",
-                        (name, phone))
+                        "INSERT INTO clients(name,phone,address) VALUES(?,?,?)",
+                        (name, phone, address))
                     client_id = cur.lastrowid
                 self._set_opening_balance(client_id, name, phone,
                                           rec.get("balance", 0))
@@ -1101,10 +1136,10 @@ class DB:
         return headers, rows
 
     def export_customers(self):
-        headers = ["Customer Name", "Phone", "Balance"]
+        headers = ["Customer Name", "Phone", "Address", "Balance"]
         rows = []
         for r in self.conn.execute("SELECT * FROM clients ORDER BY name"):
-            rows.append([r["name"], r["phone"] or "",
+            rows.append([r["name"], r["phone"] or "", r["address"] or "",
                          self.previous_balance_for_client(r["id"])])
         return headers, rows
 
@@ -1183,9 +1218,14 @@ class DB:
                 self.conn.commit()
                 if dev["status"] == "pending":
                     return self._pending_response()
+                # Approved phone hello: shop + clients + items at once.
+                # A pending phone gets none of this (see above).
+                cat = self.catalog()
                 return {"device_code": dev["code"], "status": "active",
                         "pending_approval": False,
-                        "shop_name": self.get("shop_name", "My Shop")}
+                        "shop_name": cat["shop_name"],
+                        "clients": cat["clients"], "items": cat["items"],
+                        "catalog": cat}
             self.conn.execute(
                 "INSERT INTO phone_devices(device_uuid,code,name,active,status,"
                 "created_at,last_sync) VALUES(?,NULL,?,0,'pending',?,?)",
@@ -1268,17 +1308,28 @@ class DB:
         self.conn.commit()
 
     def catalog(self):
-        clients = [{"id": r["id"], "name": r["name"] or "",
-                    "phone": r["phone"] or ""}
+        """Sync/hello payload for an approved phone: shop name from
+        Settings, every client (id/code, name, phone, address,
+        balance) and items with stock. No purchase price, ever."""
+        clients = [{"id": r["id"], "code": self.client_code(r["id"]),
+                    "name": r["name"] or "", "phone": r["phone"] or "",
+                    "address": r["address"] or "",
+                    "balance": float(r["remaining"] or 0)}
                    for r in self.conn.execute(
-                       "SELECT id,name,phone FROM clients ORDER BY name")]
+                       "SELECT c.id,c.name,c.phone,"
+                       " COALESCE(c.address,'') AS address,"
+                       " COALESCE((SELECT balance FROM bills"
+                       "   WHERE client_id=c.id ORDER BY id DESC LIMIT 1),0)"
+                       "   AS remaining"
+                       " FROM clients c ORDER BY c.name COLLATE NOCASE, c.id")]
         # Purchase price is NEVER sent to a phone.
         items = [{"id": r["id"], "name": r["name"], "sale": float(r["sale"] or 0),
                   "unit": r["unit"] or "Pcs", "barcode": r["barcode"] or "",
                   "stock": float(r["stock"] or 0)}
                  for r in self.conn.execute(
                      "SELECT id,name,sale,unit,barcode,stock FROM items ORDER BY name")]
-        return {"clients": clients, "items": items,
+        return {"shop_name": self.get("shop_name", "My Shop"),
+                "clients": clients, "items": items,
                 "server_time": datetime.now().isoformat(timespec="seconds")}
 
     def catalog_for_device(self, device_uuid):
@@ -1290,6 +1341,21 @@ class DB:
             self.conn.commit()
             return self.catalog()
 
+    def _update_client_contact(self, client_id, phone="", address=""):
+        """Mobile order sync: a non-empty phone/address from the phone
+        is saved on that client; empty values never wipe saved data.
+        Caller commits."""
+        phone = str(phone or "").strip()
+        address = str(address or "").strip()
+        if not client_id or not (phone or address):
+            return
+        if phone:
+            self.conn.execute("UPDATE clients SET phone=? WHERE id=?",
+                              (phone, int(client_id)))
+        if address:
+            self.conn.execute("UPDATE clients SET address=? WHERE id=?",
+                              (address, int(client_id)))
+
     def _sync_one_order(self, dev, order):
         """Returns None when confirmed, else an error string."""
         if not isinstance(order, dict):
@@ -1298,8 +1364,13 @@ class DB:
         if not uuid:
             return "Missing order uuid"
         existing = self.conn.execute(
-            "SELECT id FROM phone_orders WHERE uuid=?", (uuid,)).fetchone()
+            "SELECT id, client_id FROM phone_orders WHERE uuid=?",
+            (uuid,)).fetchone()
         if existing:  # idempotent re-sync: confirmed again, never duplicated
+            self._update_client_contact(existing["client_id"],
+                                        order.get("client_phone"),
+                                        order.get("client_address"))
+            self.conn.commit()
             return None
         kind = str(order.get("kind") or "order").strip()
         order_no = str(order.get("order_no") or "").strip()
@@ -1343,10 +1414,15 @@ class DB:
         except (TypeError, ValueError):
             client_id = None
         client_phone = str(order.get("client_phone") or "").strip()
+        client_address = str(order.get("client_address") or "").strip()
         if client_id is None or not self.conn.execute(
                 "SELECT id FROM clients WHERE id=?", (client_id,)).fetchone():
-            client_id = self.find_or_create_client(client_name, client_phone,
-                                                   commit=False)
+            client_id = self.find_or_create_client(
+                client_name, client_phone, commit=False,
+                address=client_address)
+        # Phone/address typed on mobile update that client (non-empty
+        # only); committed together with the order insert below.
+        self._update_client_contact(client_id, client_phone, client_address)
         total = sum(i["qty"] * i["price"] for i in clean)
         try:
             cur = self.conn.execute(
@@ -1390,8 +1466,11 @@ class DB:
                 "UPDATE phone_devices SET last_sync=? WHERE id=?",
                 (datetime.now().isoformat(timespec="seconds"), dev["id"]))
             self.conn.commit()
+            cat = self.catalog()  # fresh shop/clients/items after sync
             return {"confirmed": confirmed, "rejected": rejected,
-                    "catalog": self.catalog()}
+                    "shop_name": cat["shop_name"],
+                    "clients": cat["clients"], "items": cat["items"],
+                    "catalog": cat}
 
     def phone_order_items(self, phone_order_id):
         return [dict(r) for r in self.conn.execute(
@@ -1816,10 +1895,12 @@ class _SyncHandler(BaseHTTPRequestHandler):
             if method == "GET" and parsed.path == "/api/health":
                 self._send(200, {"ok": True,
                                  "shop_name": db.get("shop_name", "My Shop")})
-            elif method == "GET" and parsed.path == "/api/catalog":
+            elif method == "GET" and parsed.path in ("/api/catalog", "/api/hello"):
+                # hello = approved phone asking for shop/clients/items
                 uuid = (query.get("device_uuid") or [""])[0]
                 self._send(200, db.catalog_for_device(uuid))
-            elif method == "POST" and parsed.path in ("/api/register", "/api/sync"):
+            elif method == "POST" and parsed.path in ("/api/register", "/api/sync",
+                                                      "/api/hello"):
                 length = int(self.headers.get("Content-Length") or 0)
                 try:
                     body = json.loads(self.rfile.read(length) or b"{}")
@@ -1830,6 +1911,9 @@ class _SyncHandler(BaseHTTPRequestHandler):
                 if parsed.path == "/api/register":
                     self._send(200, db.register_device(
                         body.get("pairing_code"), body.get("mobile_name"),
+                        body.get("device_uuid")))
+                elif parsed.path == "/api/hello":
+                    self._send(200, db.catalog_for_device(
                         body.get("device_uuid")))
                 else:
                     self._send(200, db.sync_orders(
@@ -2160,6 +2244,7 @@ def store_license(db, key):
 
 def run_app():
     import tkinter as tk
+    import tkinter.font as tkfont
     from tkinter import ttk, messagebox, filedialog, simpledialog
 
     db = DB()
@@ -3214,7 +3299,7 @@ def run_app():
     cust_panel = tk.Frame(old_page, bg=GREY_BG)
     cust_panel.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
     row = tk.Frame(old_left, bg=GREY_BG); row.pack(fill="x")
-    f, o_search = field(row, "Search Client / Phone"); f.pack(side="left", expand=True, fill="x", padx=3)
+    f, o_search = field(row, "Search Client / Phone / Address"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, o_billno = field(row, "Bill Number"); f.pack(side="left", expand=True, fill="x", padx=3)
     f, o_from = date_field(row, "From Date", width=10); f.pack(side="left", padx=3)
     f, o_to = date_field(row, "To Date", width=10); f.pack(side="left", padx=3)
@@ -3243,42 +3328,182 @@ def run_app():
                                 font=("Segoe UI", 8, "bold"),
                                 command=lambda: refresh_customers())
     cust_search_btn.pack(side="left", ipady=1, ipadx=8)
+    # Customers panel: 2 columns (Customer Name / Address | Balance).
+    # Treeview cannot show a small grey second line inside a cell, so
+    # rows are drawn on a canvas: bold name, small grey address under
+    # it, balance on the right. Single click still filters the bills.
     tf_cust = tk.Frame(cust_panel, bg=GREY_BG); tf_cust.pack(fill="both", expand=True, pady=8)
-    cust_tree = tree(tf_cust, ["Customer Name", "Balance"], [215, 90], rows=24)
-    cust_tree.column("Customer Name", anchor="w")
-    cust_tree.column("Balance", anchor="e")
-    cust_tree.tag_configure("due", foreground=RED)
+    cust_cols = tk.Frame(tf_cust, bg="#dbe4f0")
+    cust_cols.pack(fill="x", padx=(0, 16))
+    cust_cols.columnconfigure(0, weight=215, uniform="custcols")
+    cust_cols.columnconfigure(1, weight=90, uniform="custcols")
+    cust_col_lbls = []
+    for _col, _txt in enumerate(["Customer Name / Address", "Balance"]):
+        _lbl = tk.Label(cust_cols, text=_txt, bg="#dbe4f0", fg=NAVY,
+                        font=("Segoe UI", 9, "bold"), pady=4)
+        _lbl.grid(row=0, column=_col, sticky="ew")
+        cust_col_lbls.append(_lbl)
+    cust_body = tk.Frame(tf_cust, bg=GREY_BG)
+    cust_body.pack(fill="both", expand=True)
+    cust_canvas = tk.Canvas(cust_body, bg="white", highlightthickness=1,
+                            highlightbackground="#c9d4e4", bd=0)
+    cust_sb = ttk.Scrollbar(cust_body, orient="vertical",
+                            command=cust_canvas.yview)
+    cust_canvas.configure(yscrollcommand=cust_sb.set)
+    cust_canvas.pack(side="left", fill="both", expand=True)
+    cust_sb.pack(side="right", fill="y")
     tk.Label(cust_panel, bg=GREY_BG, fg="#666666", font=("Segoe UI", 8),
-             text="Click a customer to see only his bills on the left.",
+             text="Click a customer to see only his bills on the left. "
+                  "Address shows same-name clients separately.",
              wraplength=300, justify="left", anchor="w").pack(fill="x", pady=(0, 4))
     old_filter = {"client_id": None}
+    CUST_ROW_H = 36
+    cust_state = {"rows": [], "selected": None, "draw_pending": False}
+    _cust_fonts = {
+        "name": tkfont.Font(family="Segoe UI", size=10, weight="bold"),
+        "addr": tkfont.Font(family="Segoe UI", size=8),
+        "bal": tkfont.Font(family="Segoe UI", size=10, weight="bold"),
+    }
+
+    def _cust_fit(text, font, max_w):
+        text = str(text or "")
+        if max_w <= 10 or font.measure(text) <= max_w:
+            return text
+        while text and font.measure(text + "…") > max_w:
+            text = text[:-1]
+        return text + "…" if text else "…"
+
+    def cust_draw():
+        cust_state["draw_pending"] = False
+        rows = cust_state["rows"]
+        w = cust_canvas.winfo_width()
+        if w < 60:
+            return
+        dark = db.get("theme", "white") == "dark"
+        bg = "#262c36" if dark else "white"
+        cust_canvas.config(bg=bg,
+                           highlightbackground="#3a4353" if dark else "#c9d4e4")
+        for lbl in cust_col_lbls:
+            lbl.config(bg="#0d47a1" if dark else "#dbe4f0",
+                       fg="white" if dark else NAVY)
+        cust_canvas.delete("all")
+        bal_w = max(76, int(w * 90 / 305))
+        name_w = w - bal_w - 16
+        due_fg = "#ff8a80" if dark else RED
+        plain_fg = "#e8ecf1" if dark else "#111111"
+        addr_fg = "#a7b0bc" if dark else "#666666"
+        line_fg = "#3a4353" if dark else "#e3e9f2"
+        for i, r in enumerate(rows):
+            y = i * CUST_ROW_H
+            rem = float(r.get("remaining") or 0)
+            selected = cust_state["selected"] == int(r["id"])
+            if selected:
+                cust_canvas.create_rectangle(
+                    0, y, w, y + CUST_ROW_H, fill="#1976d2", outline="")
+            name_fg = "white" if selected else (due_fg if rem > 0 else plain_fg)
+            bal_fg = name_fg
+            a_fg = "#dbeafe" if selected else addr_fg
+            address = str(r.get("address") or "").strip()
+            name_y = y + (13 if address else CUST_ROW_H // 2)
+            cust_canvas.create_text(
+                8, name_y, anchor="w", fill=name_fg, font=_cust_fonts["name"],
+                text=_cust_fit(r.get("name"), _cust_fonts["name"], name_w))
+            if address:
+                cust_canvas.create_text(
+                    8, y + 27, anchor="w", fill=a_fg, font=_cust_fonts["addr"],
+                    text=_cust_fit(address, _cust_fonts["addr"], name_w))
+            cust_canvas.create_text(
+                w - 8, y + CUST_ROW_H // 2, anchor="e", fill=bal_fg,
+                font=_cust_fonts["bal"], text=money(rem))
+            cust_canvas.create_line(w - bal_w, y, w - bal_w, y + CUST_ROW_H,
+                                    fill=line_fg)
+            cust_canvas.create_line(0, y + CUST_ROW_H - 1, w,
+                                    y + CUST_ROW_H - 1, fill=line_fg)
+        cust_canvas.configure(
+            scrollregion=(0, 0, w, max(len(rows) * CUST_ROW_H, 1)))
+
+    def _cust_draw_later(_e=None):
+        if not cust_state["draw_pending"]:
+            cust_state["draw_pending"] = True
+            cust_canvas.after_idle(cust_draw)
+
+    def _cust_see(client_id):
+        rows = cust_state["rows"]
+        idx = next((i for i, r in enumerate(rows)
+                    if int(r["id"]) == int(client_id)), None)
+        if idx is None:
+            return
+        total = max(len(rows) * CUST_ROW_H, 1)
+        top, bottom = cust_canvas.yview()
+        row_top = idx * CUST_ROW_H / total
+        row_bot = (idx + 1) * CUST_ROW_H / total
+        if row_top < top:
+            cust_canvas.yview_moveto(row_top)
+        elif row_bot > bottom:
+            cust_canvas.yview_moveto(
+                max(0.0, row_bot - (bottom - top)))
 
     def refresh_customers():
-        sel = cust_tree.selection()
-        keep = sel[0] if sel else None
+        keep = cust_state["selected"]
         total = db.conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0]
         cust_head.config(text=f"Customers ({total})")
-        cust_tree.delete(*cust_tree.get_children())
-        for r in db.customer_panel(cust_search.get()):
-            rem = r["remaining"] or 0
-            cust_tree.insert("", "end", iid=str(r["id"]),
-                             values=(r["name"], money(rem)),
-                             tags=("due",) if rem > 0 else ())
-        if keep and cust_tree.exists(keep):
-            cust_tree.selection_set(keep); cust_tree.see(keep)
+        cust_state["rows"] = [dict(r) for r in
+                              db.customer_panel(cust_search.get())]
+        if keep is not None and not any(
+                int(r["id"]) == int(keep) for r in cust_state["rows"]):
+            cust_state["selected"] = None
+            keep = None
+        cust_draw()
+        if keep is not None:
+            _cust_see(keep)
 
-    def cust_click(_e=None):
+    def cust_click(client_id=None):
         # SINGLE click (Samar): show this customer's bills on the left.
-        sel = cust_tree.selection()
-        if not sel or old_filter["client_id"] == int(sel[0]):
+        if client_id is None:
+            client_id = cust_state["selected"]
+        if client_id is None or old_filter["client_id"] == int(client_id):
             return  # already filtered; also stops refresh loop
-        old_filter["client_id"] = int(sel[0])
-        vals = cust_tree.item(sel[0], "values")
-        o_search.delete(0, "end"); o_search.insert(0, vals[0])
+        row = next((r for r in cust_state["rows"]
+                    if int(r["id"]) == int(client_id)), None)
+        if row is None:
+            return
+        old_filter["client_id"] = int(client_id)
+        o_search.delete(0, "end"); o_search.insert(0, row["name"])
         refresh_old()
 
-    cust_tree.bind("<<TreeviewSelect>>", cust_click)
-    cust_tree.bind("<Double-1>", cust_click)
+    def _cust_pick(event):
+        idx = int(cust_canvas.canvasy(event.y) // CUST_ROW_H)
+        rows = cust_state["rows"]
+        if 0 <= idx < len(rows):
+            cust_canvas.focus_set()
+            cust_state["selected"] = int(rows[idx]["id"])
+            cust_draw()
+            cust_click(cust_state["selected"])
+
+    def _cust_key(event):
+        rows = cust_state["rows"]
+        if not rows:
+            return
+        idx = next((i for i, r in enumerate(rows)
+                    if cust_state["selected"] is not None
+                    and int(r["id"]) == int(cust_state["selected"])), -1)
+        idx = min(len(rows) - 1, idx + 1) if event.keysym == "Down" \
+            else max(0, idx - 1)
+        cust_state["selected"] = int(rows[idx]["id"])
+        cust_draw(); _cust_see(cust_state["selected"])
+        cust_click(cust_state["selected"])
+
+    cust_canvas.bind("<Button-1>", _cust_pick)
+    cust_canvas.bind("<Double-1>", _cust_pick)
+    cust_canvas.bind("<Down>", _cust_key)
+    cust_canvas.bind("<Up>", _cust_key)
+    cust_canvas.bind("<Configure>", _cust_draw_later)
+    cust_canvas.bind("<MouseWheel>", lambda e: cust_canvas.yview_scroll(
+        -1 if e.delta > 0 else 1, "units"))
+    cust_canvas.bind("<Button-4>",
+                     lambda _e: cust_canvas.yview_scroll(-1, "units"))
+    cust_canvas.bind("<Button-5>",
+                     lambda _e: cust_canvas.yview_scroll(1, "units"))
     cust_search.bind("<KeyRelease>", lambda _e: refresh_customers())
     cust_search.bind("<Return>", lambda _e: refresh_customers())
 
@@ -3387,7 +3612,7 @@ def run_app():
         # Search + count on top: with 376 imported customers the list
         # is long, so Samar must see the total and find a client fast.
         top = tk.Frame(win); top.pack(fill="x", padx=10, pady=(10, 4))
-        tk.Label(top, text="Search Client / Phone / ID:",
+        tk.Label(top, text="Search Client / Phone / Address / ID:",
                  font=("Segoe UI", 11, "bold")).pack(side="left")
         e_search = tk.Entry(top, font=("Segoe UI", 12), width=28)
         e_search.pack(side="left", padx=4, ipady=3)
@@ -3422,29 +3647,40 @@ def run_app():
         e_name = tk.Entry(edit_row, font=("Segoe UI", 12)); e_name.pack(side="left", expand=True, fill="x", padx=4, ipady=3)
         tk.Label(edit_row, text="Phone:", font=("Segoe UI", 11, "bold")).pack(side="left")
         e_phone = tk.Entry(edit_row, font=("Segoe UI", 12), width=16); e_phone.pack(side="left", padx=4, ipady=3)
+        address_row = tk.Frame(win); address_row.pack(fill="x", padx=10, pady=(0, 6))
+        tk.Label(address_row, text="Edit Client - Address:",
+                 font=("Segoe UI", 11, "bold")).pack(side="left")
+        e_address = tk.Entry(address_row, font=("Segoe UI", 12))
+        e_address.pack(side="left", expand=True, fill="x", padx=4, ipady=3)
         def fill_edit(_=None):
             sel = t.selection()
             if sel:
                 vals = t.item(sel[0], "values")
                 e_name.delete(0, "end"); e_name.insert(0, vals[1])
                 e_phone.delete(0, "end"); e_phone.insert(0, vals[2])
+                row = db.conn.execute(
+                    "SELECT COALESCE(address,'') FROM clients WHERE id=?",
+                    (int(sel[0]),)).fetchone()
+                e_address.delete(0, "end")
+                e_address.insert(0, row[0] if row else "")
         def save_edit():
             sel = t.selection()
             if not sel:
                 messagebox.showwarning("Edit Client", "Select a client first.", parent=win); return
             try:
-                db.update_client(int(sel[0]), e_name.get(), e_phone.get())
+                db.update_client(int(sel[0]), e_name.get(), e_phone.get(),
+                                 e_address.get())
             except ValueError as exc:
                 messagebox.showwarning("Edit Client", str(exc), parent=win); return
             fill_balances()
-            t.selection_set(sel[0]); t.see(sel[0])
+            t.selection_set(sel[0]); t.see(sel[0]); fill_edit()
             refresh_old(); refresh_bill()
-            messagebox.showinfo("Edit Client", "Client updated. All old bills now show the new name/number.", parent=win)
-        tk.Button(edit_row, text="Save Client", bg=NAVY, fg="white", font=("Segoe UI", 11, "bold"),
+            messagebox.showinfo("Edit Client", "Client updated. All old bills now show the new name/number, and the address is saved.", parent=win)
+        tk.Button(address_row, text="Save Client", bg=NAVY, fg="white", font=("Segoe UI", 11, "bold"),
                   command=save_edit).pack(side="left", padx=4, ipady=3, ipadx=10)
         t.bind("<<TreeviewSelect>>", fill_edit)
         tk.Label(win, text="All clients show here, imported customers also (0 bills, 0 balance). "
-                           "Select to edit name/phone. Double-click to see only that client's bills.",
+                           "Select to edit name/phone/address. Double-click to see only that client's bills.",
                  font=("Segoe UI", 10), wraplength=820, justify="center").pack(pady=(0, 10))
         compact_buttons(win)
         def pick(_e):
@@ -4877,7 +5113,7 @@ def run_app():
             _b.set_selected(_n == current_page["name"])
         try:
             old_tree.tag_configure("due", foreground="#ff8a80" if dark else RED)
-            cust_tree.tag_configure("due", foreground="#ff8a80" if dark else RED)
+            cust_draw()  # panel rows recolour for the theme
         except Exception:
             pass
         style.map("TCombobox", fieldbackground=[("readonly", field_bg)],

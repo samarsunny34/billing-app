@@ -33,12 +33,13 @@ def register(db, name="Ahmed Mobile", device_uuid=None):
 
 
 def order(code="M1", seq=1, kind="order", client="Ahmed", phone="03001111111",
-          items=None, client_id=None, oid=None, reason=""):
+          items=None, client_id=None, oid=None, reason="", address=""):
     items = items if items is not None else [
         {"item_id": None, "name": "Sugar 1kg", "qty": 2, "unit": "Pcs", "price": 120}]
     no = f"{DM}-R-{code}-{seq:03d}" if kind == "return" else f"{DM}-{code}-{seq:03d}"
     return {"uuid": oid or str(uuidlib.uuid4()), "order_no": no, "kind": kind,
             "client_id": client_id, "client_name": client, "client_phone": phone,
+            "client_address": address,
             "date": TODAY.isoformat(), "created_at": TODAY.isoformat(),
             "reason": reason, "original_bill_no": "", "items": items}
 
@@ -294,7 +295,8 @@ def test_pdf_shows_order_ref_and_negative_return():
                   "discount": 0, "previous": 0, "grand": -5000, "paid": -5000,
                   "balance": 0, "order_ref": f"{DM}-R-M1-001"},
                  [{"name": "Sugar", "qty": -2, "price": 2500, "unit": "Pcs"}])
-        data = open(p, "rb").read()
+        with open(p, "rb") as fh:  # close before temp-dir cleanup (Windows)
+            data = fh.read()
         assert data[:4] == b"%PDF"
         assert f"Order: {DM}-R-M1-001".encode() in data
         assert b"-5,000" in data
@@ -309,7 +311,10 @@ def _http(method, url, body=None):
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, json.loads(r.read())
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read())
+        try:
+            return e.code, json.loads(e.read())
+        finally:
+            e.close()
 
 
 def test_http_server_end_to_end_ephemeral_port():
@@ -319,7 +324,11 @@ def test_http_server_end_to_end_ephemeral_port():
         db.add_item("Sugar 1kg", 100, 100, 120)
         code = db.pairing_code()
         db.conn.close()
-        server, _thread = start_sync_server(path, host="127.0.0.1", port=0)
+        server, thread = start_sync_server(path, host="127.0.0.1", port=0)
+        # Non-daemon handler threads: server_close() then joins them, so
+        # every per-request DB connection is closed before the temp dir
+        # is removed (Windows locks files that are still open).
+        server.daemon_threads = False
         base = f"http://127.0.0.1:{server.server_address[1]}"
         try:
             status, body = _http("GET", base + "/api/health")
@@ -360,6 +369,7 @@ def test_http_server_end_to_end_ephemeral_port():
         finally:
             server.shutdown()
             server.server_close()
+            thread.join(timeout=5)
 
 
 def test_pending_approval_blocks_until_owner_approves():
@@ -496,3 +506,132 @@ def test_device_is_stale_30_days():
     assert not device_is_stale((TODAY - timedelta(days=29)).isoformat(), TODAY)
     assert not device_is_stale("", TODAY)
     assert not device_is_stale("not-a-date", TODAY)
+
+
+def test_sync_payload_shop_name_clients_address_balance_items_stock():
+    with tempfile.TemporaryDirectory() as d:
+        db = make_db(d)
+        db.set("shop_name", "Manzoor Traders")
+        db.add_item("Sugar 1kg", 100, 80, 120)
+        db.save_bill("BILL-000001", "27 Dec 2026", "Ahmed Ali", "03001111111",
+                     [{"name": "Sugar 1kg", "qty": 1, "price": 1680,
+                       "purchase": 80}], 0, 0, 0)
+        cid = db.find_client("Ahmed Ali", "03001111111")["id"]
+        db.update_client(cid, "Ahmed Ali", "03001111111", "Stadium Road, Okara")
+        db.find_or_create_client("Bilal Ahmed", "03001234567",
+                                 address="Katchery Bazar")
+        u, code = register(db)
+        # hello/catalog payload
+        cat = db.catalog_for_device(u)
+        assert cat["shop_name"] == "Manzoor Traders"
+        by_name = {c["name"]: c for c in cat["clients"]}
+        assert by_name["Ahmed Ali"] == {
+            "id": cid, "code": db.client_code(cid), "name": "Ahmed Ali",
+            "phone": "03001111111", "address": "Stadium Road, Okara",
+            "balance": 1680.0}
+        assert by_name["Bilal Ahmed"]["address"] == "Katchery Bazar"
+        assert by_name["Bilal Ahmed"]["balance"] == 0.0
+        assert by_name["Bilal Ahmed"]["code"].startswith("C-")
+        assert cat["items"][0]["name"] == "Sugar 1kg"
+        assert cat["items"][0]["stock"] == 99.0
+        assert "purchase" not in json.dumps(cat)
+        # approved re-register (hello) carries the same payload;
+        # a pending phone still gets no clients/items
+        res = db.register_device(db.pairing_code(), "Ahmed Mobile", u)
+        assert res["shop_name"] == "Manzoor Traders"
+        assert res["clients"] == cat["clients"] and res["items"] == cat["items"]
+        pending = db.register_device(db.pairing_code(), "New Mobile",
+                                     str(uuidlib.uuid4()))
+        assert pending["shop_name"] == "Manzoor Traders"
+        assert "clients" not in pending and "items" not in pending
+        # sync response carries shop/clients/items at top level + catalog
+        res = db.sync_orders(u, [order(code, 1, client_id=cid,
+                                       client="Ahmed Ali")])
+        assert res["confirmed"] and res["shop_name"] == "Manzoor Traders"
+        assert res["clients"] == res["catalog"]["clients"]
+        assert res["items"] == res["catalog"]["items"]
+        db.conn.close()
+
+
+def test_order_sync_updates_client_phone_address_never_wipes_empty():
+    with tempfile.TemporaryDirectory() as d:
+        db = make_db(d)
+        db.add_item("Sugar 1kg", 100, 80, 120)
+        cid = db.find_or_create_client("Ahmed Ali", "03001111111",
+                                       address="Old Address")
+        u, code = register(db)
+        # mobile sends new phone + address for the known client
+        o1 = order(code, 1, client_id=cid, client="Ahmed Ali",
+                   phone="03009998888", address="Stadium Road, Okara")
+        res = db.sync_orders(u, [o1])
+        assert res["confirmed"] == [o1["uuid"]]
+        row = db.conn.execute(
+            "SELECT phone,address FROM clients WHERE id=?", (cid,)).fetchone()
+        assert tuple(row) == ("03009998888", "Stadium Road, Okara")
+        # sync response catalog already shows the updated client
+        sent = [c for c in res["clients"] if c["id"] == cid][0]
+        assert sent["phone"] == "03009998888"
+        assert sent["address"] == "Stadium Road, Okara"
+        # empty phone/address on a later order never wipes saved data
+        o2 = order(code, 2, client_id=cid, client="Ahmed Ali",
+                   phone="", address="")
+        assert db.sync_orders(u, [o2])["confirmed"] == [o2["uuid"]]
+        row = db.conn.execute(
+            "SELECT phone,address FROM clients WHERE id=?", (cid,)).fetchone()
+        assert tuple(row) == ("03009998888", "Stadium Road, Okara")
+        # only address sent: phone kept; only phone sent: address kept
+        o3 = order(code, 3, client_id=cid, client="Ahmed Ali",
+                   phone="", address="Church Road")
+        db.sync_orders(u, [o3])
+        o4 = order(code, 4, client_id=cid, client="Ahmed Ali",
+                   phone="03007776666", address="")
+        db.sync_orders(u, [o4])
+        row = db.conn.execute(
+            "SELECT phone,address FROM clients WHERE id=?", (cid,)).fetchone()
+        assert tuple(row) == ("03007776666", "Church Road")
+        # brand-new client created from a mobile order keeps phone+address
+        o5 = order(code, 5, client="New Client", phone="03210001111",
+                   address="College Road")
+        db.sync_orders(u, [o5])
+        row = db.find_client("New Client", "03210001111")
+        assert row is not None and row["address"] == "College Road"
+        # rejected order (no items) must not change the client
+        bad = order(code, 6, client_id=cid, client="Ahmed Ali",
+                    phone="03000000001", address="Wrong Address", items=[])
+        assert db.sync_orders(u, [bad])["rejected"]
+        row = db.conn.execute(
+            "SELECT phone,address FROM clients WHERE id=?", (cid,)).fetchone()
+        assert tuple(row) == ("03007776666", "Church Road")
+        db.conn.close()
+
+
+def test_http_hello_endpoint_returns_shop_clients_items():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "t.db")
+        db = DB(path)
+        db.set("shop_name", "Manzoor Traders")
+        db.add_item("Sugar 1kg", 100, 80, 120)
+        db.find_or_create_client("Ahmed Ali", "03001111111",
+                                 address="Stadium Road, Okara")
+        u, _code = register(db)
+        db.conn.close()
+        server, thread = start_sync_server(path, host="127.0.0.1", port=0)
+        server.daemon_threads = False
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            status, body = _http("GET", base + f"/api/hello?device_uuid={u}")
+            assert status == 200 and body["shop_name"] == "Manzoor Traders"
+            assert body["clients"][0]["address"] == "Stadium Road, Okara"
+            assert body["clients"][0]["balance"] == 0.0
+            assert body["items"][0]["stock"] == 100.0
+            status, body = _http("POST", base + "/api/hello",
+                                 {"device_uuid": u})
+            assert status == 200 and body["shop_name"] == "Manzoor Traders"
+            # unknown device gets no client list
+            status, body = _http(
+                "GET", base + f"/api/hello?device_uuid={uuidlib.uuid4()}")
+            assert status == 403 and "clients" not in body
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)

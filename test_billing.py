@@ -659,3 +659,130 @@ def test_bill_pdf_safe_margins(tmp_path=None):
                  re.findall(r"([\d.]+) [\d.]+ m ([\d.]+) [\d.]+ l S", data)]
         assert rules and all(a == 36 and b == 384 for a, b in rules)
         assert "Previous Balance:" in data and "Balance Remaining:" in data
+
+# ----- Client address (2026-12-28) -----
+def test_clients_address_migration_preserves_existing_data():
+    with tempfile.TemporaryDirectory() as d:
+        p=os.path.join(d,"billing_data.db")
+        c=sqlite3.connect(p)
+        c.executescript("""
+            CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO settings VALUES('shop_name','Manzoor Traders');
+            CREATE TABLE clients(id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT COLLATE NOCASE, phone TEXT);
+            INSERT INTO clients(name,phone) VALUES('Ahmed Ali','03001111111');
+            INSERT INTO clients(name,phone) VALUES('Ahmed Ali','03002222222');
+            CREATE TABLE bills(id INTEGER PRIMARY KEY AUTOINCREMENT, bill_no TEXT,
+                bill_date TEXT, client TEXT, phone TEXT, subtotal REAL, discount REAL,
+                previous REAL, grand REAL, paid REAL, balance REAL,
+                client_id INTEGER, order_ref TEXT DEFAULT '');
+            INSERT INTO bills(bill_no,bill_date,client,phone,subtotal,discount,
+                previous,grand,paid,balance,client_id)
+                VALUES('BILL-000001','27 Dec 2026','Ahmed Ali','03001111111',
+                       1680,0,0,1680,0,1680,1);
+        """); c.commit(); c.close()
+        db=DB(p)  # opening with new code upgrades in place
+        cols=[r[1] for r in db.conn.execute("PRAGMA table_info(clients)")]
+        assert "address" in cols
+        rows=db.conn.execute("SELECT id,name,phone,address FROM clients ORDER BY id").fetchall()
+        assert [tuple(r) for r in rows]==[(1,"Ahmed Ali","03001111111",""),
+                                          (2,"Ahmed Ali","03002222222","")]
+        assert db.get("shop_name")=="Manzoor Traders"
+        assert db.previous_balance_for_client(1)==1680  # balance preserved
+        assert db.conn.execute("SELECT COUNT(*) FROM bills").fetchone()[0]==1
+        # address saved, then survives reopening (migration is idempotent)
+        db.update_client(1,"Ahmed Ali","03001111111","Stadium Road, Okara")
+        db.conn.close()
+        db=DB(p)
+        assert db.conn.execute("SELECT address FROM clients WHERE id=1").fetchone()[0]=="Stadium Road, Okara"
+        assert db.conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0]==2
+        db.conn.close()
+
+def test_import_customers_address_saved_and_empty_never_wipes():
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        rec,invalid=parse_import_rows(
+            [["Customer Name","Phone","Address","Balance"],
+             ["Ahmed Ali","03001111111","Stadium Road, Okara","1680"],
+             ["Ahmed Ali","03002222222","Church Road","920"],
+             ["Bilal Ahmed","03001234567","Katchery Bazar","0"]],"customers")
+        assert invalid==0
+        assert [r["address"] for r in rec]==["Stadium Road, Okara","Church Road","Katchery Bazar"]
+        db.apply_import_customers(rec,invalid)
+        got={r["phone"]:r["address"] for r in db.conn.execute("SELECT phone,address FROM clients")}
+        assert got=={"03001111111":"Stadium Road, Okara",
+                     "03002222222":"Church Road","03001234567":"Katchery Bazar"}
+        # re-import with a corrected address updates it
+        rec2,_=parse_import_rows(
+            [["Client Name","Mobile","Customer Address","Due"],
+             ["Ahmed Ali","03001111111","Stadium Road near Church","1680"]],"customers")
+        db.apply_import_customers(rec2)
+        assert db.find_client("Ahmed Ali","03001111111")["address"]=="Stadium Road near Church"
+        # re-import with NO address column / blank address keeps saved address
+        rec3,_=parse_import_rows(
+            [["Customer Name","Phone","Balance"],
+             ["Ahmed Ali","03001111111","1680"]],"customers")
+        db.apply_import_customers(rec3)
+        assert db.find_client("Ahmed Ali","03001111111")["address"]=="Stadium Road near Church"
+        # export carries address and round-trips through the importer
+        headers,rows=db.export_customers()
+        assert headers==["Customer Name","Phone","Address","Balance"]
+        rec4,_=parse_import_rows([headers]+rows,"customers")
+        assert {r["phone"]:r["address"] for r in rec4}["03002222222"]=="Church Road"
+        db.conn.close()
+
+def test_edit_client_address_logic():
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        db.save_bill("BILL-000001","27 Dec 2026","Ahmed Ali","03001111111",
+                     [{"name":"pen","qty":1,"price":100,"purchase":80}],0,0,0)
+        cid=db.find_client("Ahmed Ali","03001111111")["id"]
+        # Edit Client window save: name + phone + address together
+        db.update_client(cid,"Ahmed Ali","03001111111","  Stadium Road, Okara  ")
+        row=db.conn.execute("SELECT name,phone,address FROM clients WHERE id=?",(cid,)).fetchone()
+        assert tuple(row)==("Ahmed Ali","03001111111","Stadium Road, Okara")
+        # old 3-arg callers keep the saved address (address=None)
+        db.update_client(cid,"Ahmed A.","03001111111")
+        assert db.conn.execute("SELECT address FROM clients WHERE id=?",(cid,)).fetchone()[0]=="Stadium Road, Okara"
+        # clearing the address field in the window saves empty
+        db.update_client(cid,"Ahmed A.","03001111111","")
+        assert db.conn.execute("SELECT address FROM clients WHERE id=?",(cid,)).fetchone()[0]==""
+        # panel/balances rows expose the address for the second line
+        db.update_client(cid,"Ahmed A.","03001111111","Church Road")
+        assert db.customer_panel()[0]["address"]=="Church Road"
+        assert db.client_balances()[0]["address"]=="Church Road"
+        db.conn.close()
+
+def test_customer_panel_address_search_and_balance_sort():
+    with tempfile.TemporaryDirectory() as d:
+        db=DB(os.path.join(d,"t.db"))
+        rec,_=parse_import_rows(
+            [["Customer Name","Phone","Address","Balance"],
+             ["Zainab Bibi","03078889900","Depalpur Road","0"],
+             ["Ahmed Ali","03001111111","Stadium Road, Okara","1680"],
+             ["Ahmed Ali","03002222222","Church Road","920"],
+             ["Bilal Ahmed","03001234567","Stadium Road","5000"],
+             ["Usman Tariq","03053334444","College Road","1050"]],"customers")
+        db.apply_import_customers(rec)
+        # no search: balance descending, then name
+        assert [(r["name"],r["remaining"]) for r in db.customer_panel()]==[
+            ("Bilal Ahmed",5000),("Ahmed Ali",1680),("Usman Tariq",1050),
+            ("Ahmed Ali",920),("Zainab Bibi",0)]
+        # address starts-with / address-word starts-with, balance first
+        assert [r["name"] for r in db.customer_panel("stadium")]==["Bilal Ahmed","Ahmed Ali"]
+        assert [r["name"] for r in db.customer_panel("road")]==[
+            "Bilal Ahmed","Ahmed Ali","Usman Tariq","Ahmed Ali","Zainab Bibi"]
+        assert [r["address"] for r in db.customer_panel("church")]==["Church Road"]
+        assert db.customer_panel("tadium")==[]   # mid-word address: no match
+        assert db.customer_panel("oad")==[]
+        # name word + phone prefix still work, same sort
+        assert [r["remaining"] for r in db.customer_panel("ahmed")]==[5000,1680,920]
+        assert [r["name"] for r in db.customer_panel("03002")]==["Ahmed Ali"]
+        assert db.customer_panel("1111111")==[]  # mid-phone: no match
+        # Old Bills left search also finds bills by client address
+        db.save_bill("BILL-000001","27 Dec 2026","Ahmed Ali","03001111111",
+                     [{"name":"pen","qty":1,"price":100,"purchase":80}],0,1680,0)
+        hits=[r["bill_no"] for r in db.search_bills("stadium")]
+        assert hits[0]=="BILL-000001" and "OPENING" in hits  # import row, as before
+        assert db.search_bills("tadium")==[]
+        db.conn.close()
