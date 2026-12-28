@@ -49,7 +49,8 @@ import pytest
 from main import (add_scanned_item, looks_like_barcode, normalize_barcode,
                   pin_lockout_seconds, purchase_price_visible, report_profit,
                   valid_pin, machine_code, activation_key_for,
-                  subscription_key_for, parse_license_key)
+                  subscription_key_for, parse_license_key,
+                  pin_reset_code_for, pin_reset_code_ok)
 
 def test_barcode_lookup_search_and_duplicate_blocked():
     with tempfile.TemporaryDirectory() as d:
@@ -257,6 +258,70 @@ def test_subscription_keys():
         assert info["expiry"] == date.today() + timedelta(days=days)
     assert parse_license_key(activation_key_for(code))["plan"] == "L"
     assert parse_license_key("Y-20271223-XXXX-XXXX-XXXX") is None
+
+def test_pin_reset_code_known_vector_and_date_window():
+    from datetime import date
+    # Known vector: locks the exact format/message MakeKey must match.
+    assert pin_reset_code_for("AAAA-BBBB-CCCC", "20261228") == "R-20261228-3B16-9B87-60DA"
+    assert pin_reset_code_for("1234-ABCD-5678", "20260101") == "R-20260101-E05E-A57C-9CEB"
+    code = "AAAA-BBBB-CCCC"
+    today = date(2026, 12, 28)
+    todays = pin_reset_code_for(code, "20261228")
+    yesterdays = pin_reset_code_for(code, "20261227")
+    two_days_old = pin_reset_code_for(code, "20261226")
+    tomorrows = pin_reset_code_for(code, "20261229")
+    assert pin_reset_code_ok(todays, code, today=today)
+    assert pin_reset_code_ok(yesterdays, code, today=today)  # yesterday still ok
+    assert not pin_reset_code_ok(two_days_old, code, today=today)
+    assert not pin_reset_code_ok(tomorrows, code, today=today)
+    # Wrong machine, wrong code, empty
+    assert not pin_reset_code_ok(todays, "ZZZZ-YYYY-XXXX", today=today)
+    assert not pin_reset_code_ok("R-20261228-0000-0000-0000", code, today=today)
+    assert not pin_reset_code_ok("", code, today=today)
+    assert not pin_reset_code_ok(None, code, today=today)
+    # Dashes optional, case and spaces ignored (typed from a phone call)
+    assert pin_reset_code_ok(todays.replace("-", ""), code, today=today)
+    assert pin_reset_code_ok(todays.lower(), code, today=today)
+    assert pin_reset_code_ok(" " + todays.replace("-", " ") + " ", code, today=today)
+    # Machine code case does not matter when generating
+    assert pin_reset_code_for(code.lower(), "20261228") == todays
+
+def test_pin_reset_with_samar_code_db_flow():
+    import main as billing_main
+    from datetime import date
+    real_machine_code = billing_main.machine_code
+    billing_main.machine_code = lambda: "AAAA-BBBB-CCCC"
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            db = DB(os.path.join(d, "t.db"))
+            old_recovery = db.set_pin("1234")
+            today = date(2026, 12, 28)
+            # Wrong code and bad PIN leave the PIN unchanged
+            with pytest.raises(ValueError):
+                db.reset_pin_with_reset_code("R-20261228-0000-0000-0000", "9999", today=today)
+            with pytest.raises(ValueError):
+                db.reset_pin_with_reset_code(
+                    pin_reset_code_for("AAAA-BBBB-CCCC", "20261228"), "99", today=today)
+            # A code for another computer does not work here
+            with pytest.raises(ValueError):
+                db.reset_pin_with_reset_code(
+                    pin_reset_code_for("ZZZZ-YYYY-XXXX", "20261228"), "9999", today=today)
+            assert db.verify_pin("1234")
+            # Yesterday's code, typed without dashes, resets the PIN and
+            # issues a fresh recovery code; the old recovery code dies.
+            yesterdays = pin_reset_code_for("AAAA-BBBB-CCCC", "20261227")
+            new_recovery = db.reset_pin_with_reset_code(
+                yesterdays.replace("-", ""), "9999", today=today)
+            assert db.verify_pin("9999") and not db.verify_pin("1234")
+            assert len(new_recovery) == 8 and new_recovery.isdigit()
+            assert new_recovery != old_recovery
+            with pytest.raises(ValueError):
+                db.reset_pin_with_recovery(old_recovery, "1111")
+            db.reset_pin_with_recovery(new_recovery, "1111")
+            assert db.verify_pin("1111")
+            db.conn.close()
+    finally:
+        billing_main.machine_code = real_machine_code
 
 def test_supplier_bill_stock_and_balance():
     from main import make_supplier_pdf, supplier_bill_text

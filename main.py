@@ -897,6 +897,18 @@ class DB:
         self._store_secret("pin", str(new_pin).strip())
         return self._issue_recovery_code()
 
+    def reset_pin_with_reset_code(self, reset_code, new_pin, today=None):
+        """Forgot PIN and recovery code both lost: Samar's dated reset
+        code for this computer sets a new PIN and a fresh recovery code
+        is issued (same as the recovery flow). pin_reset_code_ok and
+        machine_code are defined later in this file; runtime lookup."""
+        if not valid_pin(new_pin):
+            raise ValueError("New PIN must be exactly 4 numbers.")
+        if not pin_reset_code_ok(reset_code, machine_code(), today=today):
+            raise ValueError("Reset code is wrong.")
+        self._store_secret("pin", str(new_pin).strip())
+        return self._issue_recovery_code()
+
     # ----- saved items / barcode -----
     def find_item_by_barcode(self, code):
         code = normalize_barcode(code)
@@ -2711,6 +2723,40 @@ def subscription_key_for(code, plan, expiry_yyyymmdd):
     mac = hmac.new(_lic_secret(), msg.encode(), hashlib.sha256).hexdigest().upper()
     return f"{plan}-{expiry_yyyymmdd}-{mac[:4]}-{mac[4:8]}-{mac[8:12]}"
 
+def pin_reset_code_for(code, yyyymmdd):
+    """Samar's PIN reset code for one computer on one date, e.g.
+    R-20261228-XXXX-XXXX-XXXX. Given out by phone when the shopkeeper
+    has lost both the PIN and the recovery code."""
+    msg = f"{code.strip().upper()}|PINRESET|{yyyymmdd}"
+    mac = hmac.new(_lic_secret(), msg.encode(), hashlib.sha256).hexdigest().upper()
+    return f"R-{yyyymmdd}-{mac[:4]}-{mac[4:8]}-{mac[8:12]}"
+
+def pin_reset_code_ok(reset_code, code=None, today=None):
+    """True only for this computer's reset code dated today or
+    yesterday (so a code given late at night still works next
+    morning). Spaces are ignored, dashes are optional."""
+    from datetime import datetime
+    k = "".join(str(reset_code or "").split()).upper()
+    if not k:
+        return False
+    code = code or machine_code()
+    if today is None:
+        today = date.today()
+    elif isinstance(today, str):
+        try:
+            today = datetime.strptime(today.strip(), "%Y%m%d").date()
+        except ValueError:
+            return False
+    elif isinstance(today, datetime):
+        today = today.date()
+    for days_ago in (0, 1):
+        expected = pin_reset_code_for(
+            code, (today - timedelta(days=days_ago)).strftime("%Y%m%d"))
+        if hmac.compare_digest(k, expected) or \
+                hmac.compare_digest(k.replace("-", ""), expected.replace("-", "")):
+            return True
+    return False
+
 def parse_license_key(key, code=None):
     """Return {'plan','expiry'(date or None)} or None if key is invalid.
     Old keys (no plan prefix) are Lifetime."""
@@ -3122,6 +3168,12 @@ def run_app():
     def digits_only(max_len):
         return (root.register(lambda p: p == "" or (p.isdigit() and len(p) <= max_len)), "%P")
 
+    def reset_code_only():
+        # Samar reset code: letters, digits and dashes, e.g.
+        # R-20261228-XXXX-XXXX-XXXX (25 chars; dashes optional).
+        return (root.register(
+            lambda p: len(p) <= 25 and re.fullmatch(r"[A-Za-z0-9-]*", p) is not None), "%P")
+
     def make_lock_panel(parent, heading):
         """Inline lock screen (no popup): PIN entry, forgot-PIN recovery
         flow, and the new recovery code shown once after a reset."""
@@ -3154,6 +3206,23 @@ def run_app():
         new_pin_e = tk.Entry(forgot_box, font=("Segoe UI", 14, "bold"), width=10, justify="center",
                              show="•", validate="key", validatecommand=digits_only(4))
         new_pin_e.pack(ipady=4, pady=(2, 8))
+        # Buttons row for the recovery flow (filled in below, once
+        # try_reset exists) so it stays above the Samar-code section.
+        rec_btns = tk.Frame(forgot_box, bg="white"); rec_btns.pack()
+        # PIN and recovery code both lost: Samar gives a dated reset
+        # code by phone for the Machine Code shown here. It uses the
+        # same New PIN entry above.
+        tk.Frame(forgot_box, bg="#cccccc", height=1).pack(fill="x", pady=(10, 8), padx=6)
+        tk.Label(forgot_box, bg="white", fg=NAVY, font=("Segoe UI", 11, "bold"),
+                 text="Recovery code bhi nahi hai? Samar ko call karo: 03052503676").pack()
+        tk.Label(forgot_box, bg="white", fg=NAVY, font=("Segoe UI", 12, "bold"),
+                 text=f"Machine Code: {machine_code()}").pack(pady=(2, 6))
+        tk.Label(forgot_box, bg="white", font=("Segoe UI", 11, "bold"),
+                 text="Reset Code (Samar se mila hua)").pack()
+        reset_e = tk.Entry(forgot_box, font=("Segoe UI", 13, "bold"), width=24, justify="center",
+                           validate="key", validatecommand=reset_code_only())
+        reset_e.pack(ipady=4, pady=(2, 8))
+        samar_btns = tk.Frame(forgot_box, bg="white"); samar_btns.pack()
         success_box = tk.Frame(inner, bg="white")
         success_lbl = tk.Label(success_box, bg="white", fg=GREEN, font=("Segoe UI", 12, "bold"),
                                wraplength=520, justify="center")
@@ -3171,13 +3240,13 @@ def run_app():
             msg_lbl.config(text="")
             main_box.pack(); pin_e.focus_set()
 
-        def try_reset():
+        def do_reset(reset_fn):
             wait = pin_wait_left()
             if wait:
                 msg_lbl.config(text=f"Please wait. Try again in {wait} seconds.")
                 return
             try:
-                code = db.reset_pin_with_recovery(rec_e.get(), new_pin_e.get())
+                code = reset_fn()
             except ValueError as exc:
                 if "exactly 4" in str(exc):
                     msg_lbl.config(text="New PIN must be exactly 4 digits.")
@@ -3185,7 +3254,8 @@ def run_app():
                     register_pin_fail(msg_lbl)
                 return
             pin_state["fails"] = 0; pin_state["wait_until"] = 0.0
-            rec_e.delete(0, "end"); new_pin_e.delete(0, "end"); pin_e.delete(0, "end")
+            rec_e.delete(0, "end"); reset_e.delete(0, "end")
+            new_pin_e.delete(0, "end"); pin_e.delete(0, "end")
             forgot_box.pack_forget(); main_box.pack_forget(); msg_lbl.config(text="")
             success_lbl.config(
                 text="PIN has been reset. Your NEW recovery code is:\n\n"
@@ -3193,16 +3263,24 @@ def run_app():
                      "The old recovery code will no longer work.")
             success_box.pack()
 
+        def try_reset():
+            do_reset(lambda: db.reset_pin_with_recovery(rec_e.get(), new_pin_e.get()))
+
+        def try_samar_reset():
+            do_reset(lambda: db.reset_pin_with_reset_code(reset_e.get(), new_pin_e.get()))
+
         tk.Button(btn_row, text="Forgot PIN?", font=("Segoe UI", 11),
                   command=show_forgot).pack(side="left", padx=4, ipady=4, ipadx=10)
-        rec_btns = tk.Frame(forgot_box, bg="white"); rec_btns.pack()
         tk.Button(rec_btns, text="Reset PIN With Recovery Code", bg=NAVY, fg="white",
                   font=("Segoe UI", 11, "bold"), command=try_reset).pack(side="left", padx=4, ipady=4, ipadx=10)
         tk.Button(rec_btns, text="Back", font=("Segoe UI", 11),
                   command=show_main).pack(side="left", padx=4, ipady=4, ipadx=10)
+        tk.Button(samar_btns, text="Reset PIN With Samar Code", bg=NAVY, fg="white",
+                  font=("Segoe UI", 11, "bold"), command=try_samar_reset).pack(ipady=4, ipadx=10)
         pin_e.bind("<Return>", lambda _e: (try_unlock(pin_e.get(), msg_lbl),
                                            pin_e.delete(0, "end")))
         new_pin_e.bind("<Return>", lambda _e: try_reset())
+        reset_e.bind("<Return>", lambda _e: try_samar_reset())
         panel._pin_entry = pin_e
         panel._show_main = show_main
         return panel
@@ -5799,13 +5877,30 @@ def run_app():
              font=("Segoe UI", 11, "bold")).pack()
     login_rec = tk.Entry(login_rec_box, font=("Segoe UI", 14, "bold"), width=14,
                          justify="center", validate="key", validatecommand=digits_only(8))
-    login_rec.pack(ipady=4, pady=(2, 6))
+    login_rec.pack(ipady=3, pady=(2, 4))
     tk.Label(login_rec_box, text="New PIN (4 digits)", bg="white",
              font=("Segoe UI", 11, "bold")).pack()
     login_new_pin = tk.Entry(login_rec_box, font=("Segoe UI", 14, "bold"), width=10,
                              justify="center", show="\u2022",
                              validate="key", validatecommand=digits_only(4))
-    login_new_pin.pack(ipady=4, pady=(2, 6))
+    login_new_pin.pack(ipady=3, pady=(2, 4))
+    # Recovery button row (filled in below) stays above this section.
+    login_rec_btns = tk.Frame(login_rec_box, bg="white"); login_rec_btns.pack()
+    # PIN and recovery code both lost: Samar gives a dated reset code
+    # by phone for the Machine Code shown here. Same New PIN entry.
+    tk.Frame(login_rec_box, bg="#cccccc", height=1).pack(fill="x", pady=(6, 4), padx=6)
+    tk.Label(login_rec_box, bg="white", fg=NAVY, font=("Segoe UI", 10, "bold"),
+             wraplength=400, justify="center",
+             text="Recovery code bhi nahi hai? Samar ko call karo: 03052503676").pack()
+    tk.Label(login_rec_box, bg="white", fg=NAVY, font=("Segoe UI", 11, "bold"),
+             text=f"Machine Code: {machine_code()}").pack(pady=(2, 4))
+    tk.Label(login_rec_box, bg="white", font=("Segoe UI", 11, "bold"),
+             text="Reset Code (Samar se mila hua)").pack()
+    login_reset = tk.Entry(login_rec_box, font=("Segoe UI", 13, "bold"), width=24,
+                           justify="center", validate="key",
+                           validatecommand=reset_code_only())
+    login_reset.pack(ipady=3, pady=(2, 4))
+    login_samar_btns = tk.Frame(login_rec_box, bg="white"); login_samar_btns.pack()
 
     def close_login():
         login_page.place_forget()
@@ -5825,13 +5920,13 @@ def run_app():
             register_pin_fail(login_msg)
             login_pin.delete(0, "end")
 
-    def try_login_recovery():
+    def do_login_reset(reset_fn):
         wait = pin_wait_left()
         if wait:
             login_msg.config(fg=RED, text=f"Please wait. Try again in {wait} seconds.")
             return
         try:
-            code = db.reset_pin_with_recovery(login_rec.get(), login_new_pin.get())
+            code = reset_fn()
         except ValueError as exc:
             if "exactly 4" in str(exc):
                 login_msg.config(fg=RED, text="New PIN must be exactly 4 digits.")
@@ -5844,18 +5939,36 @@ def run_app():
         login_rec_box.pack_forget()
         root.after(2500, close_login)
 
-    tk.Button(login_inner, text="Login", bg=NAVY, fg="white", font=("Segoe UI", 14, "bold"),
-              command=try_login).pack(pady=(4, 6), ipady=6, ipadx=60)
-    tk.Button(login_inner, text="Forgot PIN?", font=("Segoe UI", 11),
-              command=lambda: login_rec_box.pack(pady=6)).pack(pady=(0, 4))
-    tk.Button(login_rec_box, text="Reset PIN With Recovery Code", bg=NAVY, fg="white",
-              font=("Segoe UI", 11, "bold"), command=try_login_recovery).pack(pady=4, ipady=4, ipadx=10)
-    tk.Label(login_inner, text="Software by Samar Sunny", bg="white", fg=NAVY,
+    def try_login_recovery():
+        do_login_reset(lambda: db.reset_pin_with_recovery(login_rec.get(), login_new_pin.get()))
+
+    def try_login_samar_reset():
+        do_login_reset(lambda: db.reset_pin_with_reset_code(login_reset.get(), login_new_pin.get()))
+
+    login_footer = tk.Frame(login_inner, bg="white")
+    tk.Label(login_footer, text="Software by Samar Sunny", bg="white", fg=NAVY,
              font=("Segoe UI", 10, "bold")).pack(pady=(14, 0))
-    tk.Label(login_inner, text="To purchase this software, contact:\n"
+    tk.Label(login_footer, text="To purchase this software, contact:\n"
                                "samar.sunny34@gmail.com \u00b7 03052503676",
              bg="white", fg="#666666", font=("Segoe UI", 10),
              justify="center").pack(pady=(2, 22))
+
+    def show_login_forgot():
+        # The expanded reset box (recovery + Samar code) is tall: hide
+        # the footer so everything fits on a 1366x768 screen.
+        login_footer.pack_forget()
+        login_rec_box.pack(pady=(2, 10))
+
+    tk.Button(login_inner, text="Login", bg=NAVY, fg="white", font=("Segoe UI", 14, "bold"),
+              command=try_login).pack(pady=(4, 6), ipady=6, ipadx=60)
+    tk.Button(login_inner, text="Forgot PIN?", font=("Segoe UI", 11),
+              command=show_login_forgot).pack(pady=(0, 4))
+    login_footer.pack()
+    tk.Button(login_rec_btns, text="Reset PIN With Recovery Code", bg=NAVY, fg="white",
+              font=("Segoe UI", 11, "bold"), command=try_login_recovery).pack(pady=4, ipady=4, ipadx=10)
+    tk.Button(login_samar_btns, text="Reset PIN With Samar Code", bg=NAVY, fg="white",
+              font=("Segoe UI", 11, "bold"), command=try_login_samar_reset).pack(pady=(0, 4), ipady=4, ipadx=10)
+    login_reset.bind("<Return>", lambda _e: try_login_samar_reset())
     login_pin.bind("<Return>", try_login)
 
     # Activation page: shown until this computer's key is entered.
