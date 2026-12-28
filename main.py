@@ -4259,14 +4259,6 @@ def run_app():
     po_status_lbl = tk.Label(po_top, text=sync_state["text"], bg=GREY_BG, fg=NAVY,
                              font=("Segoe UI", 10, "bold"))
     po_status_lbl.pack(side="left", padx=3)
-    tk.Label(po_top, text="Pairing Code:", bg=GREY_BG,
-             font=("Segoe UI", 10, "bold")).pack(side="left", padx=(14, 2))
-    po_code_lbl = tk.Label(po_top, text="", bg=GREY_BG, fg=NAVY,
-                           font=("Segoe UI", 16, "bold"))
-    po_code_lbl.pack(side="left", padx=2)
-    tk.Button(po_top, text="New Code", bg="white", fg="black", font=("Segoe UI", 8, "bold"),
-              command=lambda: po_code_lbl.config(
-                  text=db.regenerate_pairing_code())).pack(side="left", padx=4)
     tk.Button(po_top, text="Show QR Code", bg="#2e7d32", fg="white",
               font=("Segoe UI", 8, "bold"),
               command=lambda: show_qr_window()).pack(side="left", padx=4)
@@ -4310,8 +4302,7 @@ def run_app():
                         canvas.create_rectangle(
                             x0, y0, x0 + scale, y0 + scale,
                             fill="black", outline="black")
-            info.config(text=f"{shop}   PC: {ip}   Code: {code}")
-            po_code_lbl.config(text=code)
+            info.config(text=shop)
         draw()
         btns = tk.Frame(win); btns.pack(pady=(4, 12))
         tk.Button(btns, text="New QR", bg=NAVY, fg="white",
@@ -4424,7 +4415,7 @@ def run_app():
     pm_tree.configure(yscrollcommand=_pm_sb.set)
     pm_tree.pack(side="left", fill="both", expand=True)
     _pm_sb.pack(side="right", fill="y")
-    tk.Button(po_right, text="Approve (New Code)", bg=NAVY, fg="white",
+    tk.Button(po_right, text="Approve Mobile", bg=NAVY, fg="white",
               font=("Segoe UI", 8, "bold"),
               command=lambda: po_approve_mobile()).pack(fill="x", pady=(4, 2))
     po_restore_row = tk.Frame(po_right, bg=GREY_BG)
@@ -4469,7 +4460,6 @@ def run_app():
 
     def refresh_phone():
         po_status_lbl.config(text=sync_state["text"])
-        po_code_lbl.config(text=db.pairing_code())
         devices = db.phone_devices()
         current = po_mobile.get()
         po_mobile.config(values=["All Mobiles"] +
@@ -4668,7 +4658,7 @@ def run_app():
             messagebox.showwarning(
                 "Phone Orders",
                 "No disabled old code to restore. Disable the old mobile "
-                "first, or use Approve (New Code).")
+                "first, or use Approve Mobile.")
             return
         try:
             code = db.approve_phone_device(int(sel[0]),
@@ -5926,7 +5916,7 @@ def run_app():
     if _ok:
         try:
             start_sync_server(DB_PATH)
-            sync_state["text"] = f"Sync server: On — {local_ip()}:{SYNC_PORT}"
+            sync_state["text"] = "Sync server: On"
         except OSError:
             sync_state["text"] = (f"Sync server: Off — port {SYNC_PORT} is busy. "
                                   "Close the other copy of this app and restart.")

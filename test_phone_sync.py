@@ -1,3 +1,4 @@
+from pathlib import Path
 import json
 import os
 import tempfile
@@ -679,3 +680,13 @@ def test_firewall_rule_once_and_elevate():
     assert calls == []
     assert ensure_firewall_rule(None, platform="linux",
                                 frozen=True) == "skipped"
+
+
+def test_phone_orders_hides_ip_and_pairing_code():
+    src = (Path(__file__).with_name("main.py")).read_text(encoding="utf-8")
+    assert 'text="Show QR Code"' in src
+    assert 'text="Pairing Code:"' not in src
+    assert 'text="New Code"' not in src
+    assert "po_code_lbl" not in src
+    assert 'info.config(text=shop)' in src
+    assert 'sync_state["text"] = "Sync server: On"' in src
