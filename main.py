@@ -2056,6 +2056,324 @@ class DB:
 
 
 
+# --- QR code (pure stdlib, byte mode, error correction M, versions 1-10) ---
+_QR_M = {  # version: (total codewords, ec per block, ((blocks, data cw), ...))
+    1: (26, 10, ((1, 16),)), 2: (44, 16, ((1, 28),)),
+    3: (70, 26, ((1, 44),)), 4: (100, 18, ((2, 32),)),
+    5: (134, 24, ((2, 43),)), 6: (172, 16, ((4, 27),)),
+    7: (196, 18, ((4, 31),)), 8: (242, 22, ((2, 38), (2, 39))),
+    9: (292, 22, ((3, 36), (2, 37))), 10: (346, 26, ((4, 43), (1, 44))),
+}
+_QR_ALIGN = {1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30],
+             6: [6, 34], 7: [6, 22, 38], 8: [6, 24, 42],
+             9: [6, 26, 46], 10: [6, 28, 50]}
+_QR_REMAINDER = {1: 0, 2: 7, 3: 7, 4: 7, 5: 7, 6: 7, 7: 0, 8: 0, 9: 0, 10: 0}
+_GF_EXP = [0] * 512
+_GF_LOG = [0] * 256
+_x = 1
+for _i in range(255):
+    _GF_EXP[_i] = _x; _GF_LOG[_x] = _i
+    _x <<= 1
+    if _x & 0x100:
+        _x ^= 0x11D
+for _i in range(255, 512):
+    _GF_EXP[_i] = _GF_EXP[_i - 255]
+
+
+def _gf_mul(a, b):
+    return 0 if a == 0 or b == 0 else _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+
+
+def _rs_divisor(deg):
+    result = [0] * (deg - 1) + [1]
+    root = 1
+    for _ in range(deg):
+        for j in range(len(result)):
+            result[j] = _gf_mul(result[j], root)
+            if j + 1 < len(result):
+                result[j] ^= result[j + 1]
+        root = _gf_mul(root, 0x02)
+    return result
+
+
+def _rs_remainder(data, divisor):
+    result = [0] * len(divisor)
+    for b in data:
+        factor = b ^ result.pop(0)
+        result.append(0)
+        for i, coef in enumerate(divisor):
+            result[i] ^= _gf_mul(coef, factor)
+    return result
+
+
+def qr_matrix(text):
+    """QR modules for text as list of rows of 0/1 (no quiet zone)."""
+    data = str(text).encode("utf-8")
+    version = None
+    for v in range(1, 11):
+        total, ec, groups = _QR_M[v]
+        data_cw = sum(n * d for n, d in groups)
+        count_bits = 8 if v <= 9 else 16
+        if 4 + count_bits + 8 * len(data) <= data_cw * 8:
+            version = v
+            break
+    if version is None:
+        raise ValueError("Text too long for QR code")
+    total, ec_len, groups = _QR_M[version]
+    data_cw = sum(n * d for n, d in groups)
+    bits = []
+
+    def put(val, n):
+        for i in range(n - 1, -1, -1):
+            bits.append((val >> i) & 1)
+    put(0b0100, 4)
+    put(len(data), 8 if version <= 9 else 16)
+    for b in data:
+        put(b, 8)
+    put(0, min(4, data_cw * 8 - len(bits)))
+    while len(bits) % 8:
+        bits.append(0)
+    codewords = []
+    for i in range(0, len(bits), 8):
+        byte = 0
+        for bit in bits[i:i + 8]:
+            byte = (byte << 1) | bit
+        codewords.append(byte)
+    pad = 0xEC
+    while len(codewords) < data_cw:
+        codewords.append(pad)
+        pad ^= 0xEC ^ 0x11
+    # split into blocks, EC, interleave
+    blocks, pos = [], 0
+    for count, size in groups:
+        for _ in range(count):
+            blocks.append(codewords[pos:pos + size]); pos += size
+    divisor = _rs_divisor(ec_len)
+    ecs = [_rs_remainder(b, divisor) for b in blocks]
+    final = []
+    for i in range(max(len(b) for b in blocks)):
+        for b in blocks:
+            if i < len(b):
+                final.append(b[i])
+    for i in range(ec_len):
+        for e in ecs:
+            final.append(e[i])
+    data_bits = []
+    for b in final:
+        for i in range(7, -1, -1):
+            data_bits.append((b >> i) & 1)
+    data_bits += [0] * _QR_REMAINDER[version]
+
+    size = version * 4 + 17
+    modules = [[None] * size for _ in range(size)]
+    is_func = [[False] * size for _ in range(size)]
+
+    def set_func(x, y, dark):
+        if 0 <= x < size and 0 <= y < size:
+            modules[y][x] = 1 if dark else 0
+            is_func[y][x] = True
+
+    # timing
+    for i in range(size):
+        set_func(i, 6, i % 2 == 0)
+        set_func(6, i, i % 2 == 0)
+    # finders + separators
+    for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                dist = max(abs(dx), abs(dy))
+                set_func(cx + dx, cy + dy, dist != 2 and dist != 4)
+    # alignment
+    centers = _QR_ALIGN[version]
+    for cy in centers:
+        for cx in centers:
+            if (cx, cy) in ((centers[0], centers[0]),
+                            (centers[-1], centers[0]),
+                            (centers[0], centers[-1])):
+                continue
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    set_func(cx + dx, cy + dy, max(abs(dx), abs(dy)) != 1)
+    # reserve format areas + dark module
+    for i in range(9):
+        if not is_func[8][i]:
+            set_func(i, 8, False)
+        if not is_func[i][8]:
+            set_func(8, i, False)
+    for i in range(8):
+        set_func(size - 1 - i, 8, False)
+        set_func(8, size - 1 - i, False)
+    set_func(8, size - 8, True)
+    # version info
+    if version >= 7:
+        rem = version
+        for _ in range(12):
+            rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+        vbits = version << 12 | rem
+        for i in range(18):
+            dark = ((vbits >> i) & 1) != 0
+            set_func(size - 11 + i % 3, i // 3, dark)
+            set_func(i // 3, size - 11 + i % 3, dark)
+    # place data zigzag
+    i = 0
+    upward = True
+    col = size - 1
+    while col >= 1:
+        if col == 6:
+            col = 5
+        rows = range(size - 1, -1, -1) if upward else range(size)
+        for y in rows:
+            for x in (col, col - 1):
+                if not is_func[y][x]:
+                    modules[y][x] = data_bits[i] if i < len(data_bits) else 0
+                    i += 1
+        col -= 2
+        upward = not upward
+
+    def apply_mask(mask):
+        out = [row[:] for row in modules]
+        for y in range(size):
+            for x in range(size):
+                if is_func[y][x]:
+                    continue
+                if mask == 0:
+                    flip = (x + y) % 2 == 0
+                elif mask == 1:
+                    flip = y % 2 == 0
+                elif mask == 2:
+                    flip = x % 3 == 0
+                elif mask == 3:
+                    flip = (x + y) % 3 == 0
+                elif mask == 4:
+                    flip = (x // 3 + y // 2) % 2 == 0
+                elif mask == 5:
+                    flip = (x * y) % 2 + (x * y) % 3 == 0
+                elif mask == 6:
+                    flip = ((x * y) % 2 + (x * y) % 3) % 2 == 0
+                else:
+                    flip = ((x + y) % 2 + (x * y) % 3) % 2 == 0
+                if flip:
+                    out[y][x] ^= 1
+        return out
+
+    def draw_format(m, mask):
+        data5 = (0b00 << 3) | mask  # EC level M = 00
+        rem = data5
+        for _ in range(10):
+            rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+        fbits = ((data5 << 10) | rem) ^ 0x5412
+        for i in range(6):
+            m[i][8] = (fbits >> i) & 1
+        m[7][8] = (fbits >> 6) & 1
+        m[8][8] = (fbits >> 7) & 1
+        m[8][7] = (fbits >> 8) & 1
+        for i in range(9, 15):
+            m[8][14 - i] = (fbits >> i) & 1
+        for i in range(8):
+            m[8][size - 1 - i] = (fbits >> i) & 1
+        for i in range(8, 15):
+            m[size - 15 + i][8] = (fbits >> i) & 1
+        m[size - 8][8] = 1
+        return m
+
+    def penalty(m):
+        score = 0
+        lines = m + [[m[y][x] for y in range(size)] for x in range(size)]
+        for line in lines:
+            run_color, run_len = line[0], 1
+            for c in line[1:] + [None]:
+                if c == run_color:
+                    run_len += 1
+                else:
+                    if run_len >= 5:
+                        score += 3 + (run_len - 5)
+                    run_color, run_len = c, 1
+            s = "".join(str(c) for c in line)
+            for pat in ("10111010000", "00001011101"):
+                start = 0
+                while True:
+                    idx = s.find(pat, start)
+                    if idx < 0:
+                        break
+                    score += 40
+                    start = idx + 1
+        for y in range(size - 1):
+            for x in range(size - 1):
+                if m[y][x] == m[y][x + 1] == m[y + 1][x] == m[y + 1][x + 1]:
+                    score += 3
+        dark = sum(sum(r) for r in m)
+        percent = dark * 100 // (size * size)
+        score += (abs(percent - 50) // 5) * 10
+        return score
+
+    best, best_score = None, None
+    for mask in range(8):
+        cand = draw_format(apply_mask(mask), mask)
+        s = penalty(cand)
+        if best_score is None or s < best_score:
+            best, best_score = cand, s
+    return best
+
+
+def pairing_url(ip, code, shop="", port=8765):
+    """Deep link the phone camera opens in Billing Mobile.
+    Host is fixed 'pair' (Android intent filter); IP travels in query
+    because Flet route drops the host."""
+    q = urllib.parse.urlencode(
+        {"ip": ip, "port": port, "code": code, "shop": shop or ""})
+    return f"billing://pair?{q}"
+
+
+def ensure_firewall_rule(db=None, platform=None, frozen=None, runner=None,
+                         elevate=None):
+    """Add inbound TCP 8765 (Private) firewall rule once, Windows exe
+    only. Elevates once via UAC if netsh is refused. Never raises.
+    Returns 'done'/'exists'/'elevated'/'skipped'/'failed'."""
+    platform = sys.platform if platform is None else platform
+    frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
+    if not platform.startswith("win") or not frozen:
+        return "skipped"
+    try:
+        if db is not None and db.get("firewall_rule_done", "") == "1":
+            return "done"
+    except Exception:
+        pass
+    name = "Billing App Sync"
+    run = runner or (lambda args: subprocess.run(
+        args, capture_output=True, text=True, timeout=20,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
+    try:
+        shown = run(["netsh", "advfirewall", "firewall", "show", "rule",
+                     f"name={name}"])
+        if shown.returncode == 0 and name in (shown.stdout or ""):
+            if db is not None:
+                db.set("firewall_rule_done", "1")
+            return "exists"
+        add_args = ["netsh", "advfirewall", "firewall", "add", "rule",
+                    f"name={name}", "dir=in", "action=allow",
+                    "protocol=TCP", "localport=8765", "profile=private"]
+        added = run(add_args)
+        if added.returncode == 0:
+            if db is not None:
+                db.set("firewall_rule_done", "1")
+            return "done"
+        # Refused (not admin): one UAC prompt, remembered either way so
+        # the user is never nagged on every startup.
+        if elevate is None:
+            import ctypes
+            params = " ".join(add_args[1:])
+            rc = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", "netsh", params, None, 0)
+            ok = rc > 32
+        else:
+            ok = bool(elevate(add_args))
+        if db is not None:
+            db.set("firewall_rule_done", "1")
+        return "elevated" if ok else "failed"
+    except Exception:
+        return "failed"
+
+
 # ----- phone sync HTTP server (stdlib only, daemon thread) -----
 def local_ip():
     try:
@@ -2457,6 +2775,9 @@ def run_app():
         ensure_desktop_shortcut()
     except Exception:
         pass
+    # One-time Windows Firewall allow for phone sync (UAC once max).
+    threading.Thread(target=lambda: ensure_firewall_rule(db),
+                     daemon=True).start()
     root = tk.Tk()
     root.title("Billing App for Shops — by Samar Sunny")
     try:
@@ -3946,12 +4267,66 @@ def run_app():
     tk.Button(po_top, text="New Code", bg="white", fg="black", font=("Segoe UI", 8, "bold"),
               command=lambda: po_code_lbl.config(
                   text=db.regenerate_pairing_code())).pack(side="left", padx=4)
+    tk.Button(po_top, text="Show QR Code", bg="#2e7d32", fg="white",
+              font=("Segoe UI", 8, "bold"),
+              command=lambda: show_qr_window()).pack(side="left", padx=4)
     tk.Button(po_top, text="Refresh", bg=NAVY, fg="white",
               font=("Segoe UI", 8, "bold"),
               command=lambda: refresh_phone()).pack(side="right", padx=3)
     tk.Label(phone_page, bg=GREY_BG, fg="#666666", font=("Segoe UI", 8),
              text="First time: if Windows Firewall asks, click Allow. "
                   "Phone and PC must be on same shop WiFi.").pack(anchor="w", padx=3)
+
+
+    def show_qr_window():
+        win = tk.Toplevel(root)
+        win.title("Pair Phone - QR Code")
+        win.resizable(False, False)
+        win.transient(root)
+        tk.Label(win, text="Phone camera se ye QR scan karo",
+                 font=("Segoe UI", 14, "bold"), fg=NAVY).pack(pady=(12, 2))
+        tk.Label(win, text="Billing Mobile app khul jayegi aur phone "
+                           "connect ho jayega.\nPhone aur PC ek hi WiFi par hon.",
+                 font=("Segoe UI", 10), justify="center").pack(pady=2)
+        canvas = tk.Canvas(win, bg="white", highlightthickness=0)
+        canvas.pack(padx=16, pady=8)
+        info = tk.Label(win, font=("Segoe UI", 10), fg="#555555")
+        info.pack(pady=2)
+
+        def draw():
+            ip = local_ip()
+            code = db.pairing_code()
+            shop = db.get("shop_name", "") or ""
+            url = pairing_url(ip, code, shop, SYNC_PORT)
+            matrix = qr_matrix(url)
+            n = len(matrix); scale = max(6, 360 // n); quiet = 4
+            px = (n + 2 * quiet) * scale
+            canvas.config(width=px, height=px)
+            canvas.delete("all")
+            for y, row in enumerate(matrix):
+                for x, dark in enumerate(row):
+                    if dark:
+                        x0 = (x + quiet) * scale; y0 = (y + quiet) * scale
+                        canvas.create_rectangle(
+                            x0, y0, x0 + scale, y0 + scale,
+                            fill="black", outline="black")
+            info.config(text=f"{shop}   PC: {ip}   Code: {code}")
+            po_code_lbl.config(text=code)
+        draw()
+        btns = tk.Frame(win); btns.pack(pady=(4, 12))
+        tk.Button(btns, text="New QR", bg=NAVY, fg="white",
+                  font=("Segoe UI", 10, "bold"),
+                  command=lambda: (db.regenerate_pairing_code(), draw())
+                  ).pack(side="left", padx=6, ipadx=14, ipady=5)
+        tk.Button(btns, text="Close", bg="white", fg="black",
+                  font=("Segoe UI", 10, "bold"), command=win.destroy
+                  ).pack(side="left", padx=6, ipadx=14, ipady=5)
+        win.update_idletasks()
+        x = root.winfo_rootx() + (root.winfo_width() - win.winfo_width()) // 2
+        y = root.winfo_rooty() + (root.winfo_height() - win.winfo_height()) // 2
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        win.grab_set()
+        win.focus_set()
 
     po_filter = tk.Frame(phone_page, bg=GREY_BG); po_filter.pack(fill="x", pady=3)
     tk.Label(po_filter, text="Date:", bg=GREY_BG,

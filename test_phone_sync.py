@@ -635,3 +635,47 @@ def test_http_hello_endpoint_returns_shop_clients_items():
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+
+def test_qr_matrix_and_pairing_url():
+    from main import pairing_url, qr_matrix
+    url = pairing_url("192.168.100.205", "751488", "Manzoor Traders")
+    assert url.startswith("billing://pair?ip=192.168.100.205")
+    assert "code=751488" in url and "shop=Manzoor+Traders" in url
+    m = qr_matrix(url)
+    assert len(m) == len(m[0]) and len(m) >= 21
+    assert m[0][:7] == [1, 1, 1, 1, 1, 1, 1]  # finder top row
+    assert qr_matrix("HELLO") != qr_matrix("HELLO!")
+
+
+def test_firewall_rule_once_and_elevate():
+    from main import ensure_firewall_rule
+    calls = []
+
+    class R:
+        def __init__(self, rc, out=""):
+            self.returncode, self.stdout = rc, out
+
+    class FakeDB:
+        def __init__(self):
+            self.data = {}
+        def get(self, k, d=""):
+            return self.data.get(k, d)
+        def set(self, k, v):
+            self.data[k] = v
+
+    db = FakeDB()
+    def runner(args):
+        calls.append(args)
+        return R(1) if "show" in args else R(1)  # add refused
+    out = ensure_firewall_rule(db, platform="win32", frozen=True,
+                               runner=runner, elevate=lambda a: True)
+    assert out == "elevated" and db.data["firewall_rule_done"] == "1"
+    assert any("localport=8765" in " ".join(c) for c in calls)
+    # remembered: no second attempt / UAC nag
+    calls.clear()
+    assert ensure_firewall_rule(db, platform="win32", frozen=True,
+                                runner=runner) == "done"
+    assert calls == []
+    assert ensure_firewall_rule(None, platform="linux",
+                                frozen=True) == "skipped"
