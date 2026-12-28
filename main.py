@@ -15,6 +15,7 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -28,6 +29,202 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0])) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(APP_DIR, "billing_data.db")
+
+AUTO_BACKUP_KEEP = 8
+AUTO_BACKUP_EVERY_DAYS = 7
+_AUTO_BACKUP_RE = re.compile(r"^billing_data_(\d{4}-\d{2}-\d{2})\.db$")
+
+
+def resource_path(name):
+    """Bundled file (icon) path: PyInstaller temp folder when frozen,
+    otherwise beside main.py."""
+    base = getattr(sys, "_MEIPASS", None) or APP_DIR
+    return os.path.join(base, name)
+
+
+def safe_filename_part(text, fallback="client"):
+    """Filesystem-safe piece of a filename: 'hafiz kanwal' -> 'hafiz-kanwal'."""
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "-", str(text or "").strip())
+    safe = re.sub(r"-{2,}", "-", safe).strip("-_")
+    return safe or fallback
+
+
+def _bill_date_value(bill, today=None):
+    raw = str((bill or {}).get("bill_date") or "").strip()
+    for fmt in ("%Y-%m-%d", "%d %b %Y", "%d-%m-%Y", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(raw, fmt).date()
+        except ValueError:
+            continue
+    return today or date.today()
+
+
+def bill_pdf_path(bill, app_dir=None, today=None, create=True):
+    """Bills/YYYY-MM/YYYY-MM-DD_BILL-xxxxxx_client.pdf beside the exe.
+    Deterministic, so reprinting the same bill overwrites the same file."""
+    bill = bill or {}
+    when = _bill_date_value(bill, today)
+    folder = os.path.join(app_dir or APP_DIR, "Bills", when.strftime("%Y-%m"))
+    if create:
+        os.makedirs(folder, exist_ok=True)
+    name = (f"{when.isoformat()}_{safe_filename_part(bill.get('bill_no'), 'BILL')}"
+            f"_{safe_filename_part(bill.get('client'))}.pdf")
+    return os.path.join(folder, name)
+
+
+def list_auto_backups(backup_dir):
+    """[(date, path)] of weekly auto backups, oldest first."""
+    found = []
+    try:
+        names = os.listdir(backup_dir)
+    except OSError:
+        return found
+    for name in names:
+        m = _AUTO_BACKUP_RE.match(name)
+        if not m:
+            continue
+        try:
+            found.append((date.fromisoformat(m.group(1)),
+                          os.path.join(backup_dir, name)))
+        except ValueError:
+            continue
+    return sorted(found)
+
+
+def auto_backup_due(backup_dir, today=None):
+    """True when there is no weekly backup, or the newest is over
+    AUTO_BACKUP_EVERY_DAYS old."""
+    backups = list_auto_backups(backup_dir)
+    if not backups:
+        return True
+    return ((today or date.today()) - backups[-1][0]).days > AUTO_BACKUP_EVERY_DAYS
+
+
+def prune_auto_backups(backup_dir, keep=AUTO_BACKUP_KEEP):
+    """Delete oldest weekly backups beyond the newest `keep`. Returns
+    the paths removed. Other files in the folder are never touched."""
+    backups = list_auto_backups(backup_dir)
+    removed = []
+    for _when, path in backups[:-keep] if keep > 0 else backups:
+        try:
+            os.remove(path)
+            removed.append(path)
+        except OSError:
+            pass
+    return removed
+
+
+def make_auto_backup(db_path=None, app_dir=None, today=None,
+                     keep=AUTO_BACKUP_KEEP):
+    """Weekly backup on startup: Backup/billing_data_YYYY-MM-DD.db,
+    keeping the newest `keep`. Returns the new path, or None when a
+    recent backup already exists (rotation still runs)."""
+    db_path = db_path or DB_PATH
+    backup_dir = os.path.join(app_dir or APP_DIR, "Backup")
+    today = today or date.today()
+    if not os.path.exists(db_path):
+        return None
+    os.makedirs(backup_dir, exist_ok=True)
+    dest = os.path.join(backup_dir, f"billing_data_{today.isoformat()}.db")
+    made = None
+    if auto_backup_due(backup_dir, today) and not os.path.exists(dest):
+        shutil.copyfile(db_path, dest)
+        made = dest
+    prune_auto_backups(backup_dir, keep)
+    return made
+
+
+def is_valid_backup(path):
+    """True only for a real Billing App database file."""
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    return {"settings", "items", "bills"} <= tables
+
+
+def restore_backup(src, db_path=None, app_dir=None, now=None):
+    """Replace the live database with `src`. The current database is
+    first copied to Backup/billing_data_before_restore_<stamp>.db so a
+    wrong restore can be undone. Caller must close any open connection
+    to db_path first (Windows locks the file). Returns safety path."""
+    db_path = db_path or DB_PATH
+    if not is_valid_backup(src):
+        raise ValueError("That file is not a Billing App backup.")
+    if os.path.abspath(src) == os.path.abspath(db_path):
+        raise ValueError("That is the current data file, not a backup.")
+    backup_dir = os.path.join(app_dir or APP_DIR, "Backup")
+    os.makedirs(backup_dir, exist_ok=True)
+    stamp = (now or datetime.now()).strftime("%Y-%m-%d_%H%M%S")
+    safety = os.path.join(
+        backup_dir, f"billing_data_before_restore_{stamp}.db")
+    if os.path.exists(db_path):
+        shutil.copyfile(db_path, safety)
+    tmp = db_path + ".restore-tmp"
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, db_path)
+    return safety if os.path.exists(safety) else None
+
+
+def _windows_desktop_dir():
+    """Real Desktop folder (honours OneDrive redirection), no admin."""
+    try:
+        import winreg
+        with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer"
+                r"\User Shell Folders") as key:
+            value, _ = winreg.QueryValueEx(key, "Desktop")
+        folder = os.path.expandvars(value)
+        if folder:
+            return folder
+    except Exception:
+        pass
+    profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    return os.path.join(profile, "Desktop")
+
+
+def _ps_quote(text):
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def ensure_desktop_shortcut(exe_path=None, desktop_dir=None, platform=None,
+                            runner=None):
+    """Create/update 'Billing App.lnk' on the Desktop pointing at the
+    exe, with the exe folder as working directory (data stays beside
+    the exe, e.g. on D:). Runs every startup, so moving the folder
+    fixes the shortcut next launch. Windows + frozen exe only; returns
+    (shortcut_path, existed_before) or None when not applicable."""
+    platform = sys.platform if platform is None else platform
+    if not platform.startswith("win"):
+        return None
+    if exe_path is None:
+        if not getattr(sys, "frozen", False):
+            return None
+        exe_path = os.path.abspath(sys.executable)
+    exe_path = os.path.abspath(exe_path)
+    desktop_dir = desktop_dir or _windows_desktop_dir()
+    os.makedirs(desktop_dir, exist_ok=True)
+    shortcut = os.path.join(desktop_dir, "Billing App.lnk")
+    existed = os.path.exists(shortcut)
+    script = (
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut("
+        f"{_ps_quote(shortcut)});"
+        f"$s.TargetPath={_ps_quote(exe_path)};"
+        f"$s.WorkingDirectory={_ps_quote(os.path.dirname(exe_path))};"
+        f"$s.IconLocation={_ps_quote(exe_path + ',0')};"
+        "$s.Description='Billing App for Shops';$s.Save()")
+    run = runner or subprocess.run
+    run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+        check=True, capture_output=True, timeout=30)
+    return shortcut, existed
 
 NAVY = "#0d47a1"
 GREY_BG = "#f0f2f5"
@@ -2248,8 +2445,35 @@ def run_app():
     from tkinter import ttk, messagebox, filedialog, simpledialog
 
     db = DB()
+    # Weekly auto backup (Backup/ folder beside the exe, last 8 kept)
+    # and Desktop shortcut pointing here, so the app can live on D:
+    # while its icon sits on the Desktop / taskbar. Never block startup.
+    try:
+        db.conn.commit()
+        make_auto_backup(DB_PATH, APP_DIR)
+    except Exception:
+        pass
+    try:
+        ensure_desktop_shortcut()
+    except Exception:
+        pass
     root = tk.Tk()
     root.title("Billing App for Shops — by Samar Sunny")
+    try:
+        # Icon is generated at build time (make_icon.py); if it is
+        # missing for any reason the app still starts with the
+        # default window icon.
+        if sys.platform.startswith("win"):
+            ico = resource_path("icon.ico")
+            if os.path.exists(ico):
+                root.iconbitmap(ico)
+        else:
+            png = resource_path("icon.png")
+            if os.path.exists(png):
+                root._app_icon = tk.PhotoImage(file=png)
+                root.iconphoto(True, root._app_icon)
+    except Exception:
+        pass
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
     root.geometry(f"{min(1280, sw)}x{min(820, sh - 60)}")
     root.minsize(900, 560)
@@ -3013,7 +3237,7 @@ def run_app():
             return
         shop = {"shop_name": db.get("shop_name"), "shop_phone": db.get("shop_phone"),
                 "shop_address": db.get("shop_address")}
-        path = os.path.join(APP_DIR, f"{bill['bill_no']}.pdf")
+        path = bill_pdf_path(bill)
         make_pdf(path, shop, bill, items)
         try:
             if sys.platform.startswith("win"):
@@ -3966,7 +4190,7 @@ def run_app():
             return False
         shop = {"shop_name": db.get("shop_name"), "shop_phone": db.get("shop_phone"),
                 "shop_address": db.get("shop_address")}
-        path = os.path.join(APP_DIR, f"{bill['bill_no']}.pdf")
+        path = bill_pdf_path(bill)
         try:
             make_pdf(path, shop, bill, items)
             if sys.platform.startswith("win"):
@@ -4349,6 +4573,72 @@ def run_app():
               command=backup).pack(side="left", padx=3, ipady=4, ipadx=14)
     tk.Button(btns, text="Load Sample Items", font=("Segoe UI", 12),
               command=load_sample).pack(side="left", padx=3, ipady=4, ipadx=10)
+
+    def restore_backup_ui():
+        backup_dir = os.path.join(APP_DIR, "Backup")
+        path = filedialog.askopenfilename(
+            title="Choose backup file to restore",
+            initialdir=backup_dir if os.path.isdir(backup_dir) else APP_DIR,
+            filetypes=[("Billing backup", "*.db"), ("All files", "*.*")])
+        if not path:
+            return
+        if not is_valid_backup(path):
+            messagebox.showwarning(
+                "Restore Backup",
+                "That file is not a Billing App backup. Nothing was changed.")
+            return
+        if not messagebox.askyesno(
+                "Restore Backup",
+                f"Restore this backup?\n\n{path}\n\n"
+                "Current data will be replaced. A safety copy of the "
+                "current data is saved in the Backup folder first.\n\n"
+                "The app will close. Open it again after restoring."):
+            return
+        try:
+            db.conn.commit(); db.conn.close()
+            safety = restore_backup(path, DB_PATH, APP_DIR)
+        except Exception as exc:
+            messagebox.showerror(
+                "Restore Backup",
+                f"Restore failed:\n{exc}\n\nClose the app and open it again.")
+            root.destroy()
+            return
+        messagebox.showinfo(
+            "Restore Backup",
+            "Backup restored.\n"
+            + (f"Safety copy of old data:\n{safety}\n\n" if safety else "")
+            + "The app will close now. Open it again to use the restored data.")
+        root.destroy()
+
+    def desktop_shortcut_ui():
+        try:
+            result = ensure_desktop_shortcut()
+        except Exception as exc:
+            messagebox.showwarning(
+                "Desktop Shortcut", f"Could not create the shortcut:\n{exc}")
+            return
+        if result is None:
+            messagebox.showinfo(
+                "Desktop Shortcut",
+                "Desktop shortcut is created by the Windows app (BillingApp.exe). "
+                "It appears on the Desktop automatically when the app opens.")
+            return
+        shortcut, existed = result
+        messagebox.showinfo(
+            "Desktop Shortcut",
+            f"{'Updated' if existed else 'Created'}:\n{shortcut}\n\n"
+            "You can pin it to the taskbar (right-click > Pin to taskbar).")
+
+    btns2 = tk.Frame(left, bg="white"); btns2.pack(anchor="w", pady=(0, 4))
+    tk.Button(btns2, text="Restore Backup", font=("Segoe UI", 12, "bold"),
+              bg="#ef6c00", fg="white",
+              command=restore_backup_ui).pack(side="left", padx=3, ipady=4, ipadx=14)
+    tk.Button(btns2, text="Create Desktop Shortcut", font=("Segoe UI", 12),
+              command=desktop_shortcut_ui).pack(side="left", padx=3, ipady=4, ipadx=10)
+    tk.Label(left, text="Auto backup: weekly copy in the Backup folder "
+                        "(last 8 kept). Bill PDFs: Bills folder, month by month.",
+             bg="white", fg="#666666", font=("Segoe UI", 9),
+             wraplength=420, justify="left").pack(anchor="w", padx=3)
 
     # ----- PIN management (inside Settings, so it is itself locked) -----
     tk.Label(pin_box, text="PIN Lock (Optional)", bg="white", fg=NAVY,

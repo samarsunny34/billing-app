@@ -786,3 +786,126 @@ def test_customer_panel_address_search_and_balance_sort():
         assert hits[0]=="BILL-000001" and "OPENING" in hits  # import row, as before
         assert db.search_bills("tadium")==[]
         db.conn.close()
+
+from datetime import date as _date, datetime as _datetime, timedelta as _td
+from main import (auto_backup_due, bill_pdf_path, ensure_desktop_shortcut,
+                  is_valid_backup, list_auto_backups, make_auto_backup,
+                  restore_backup, safe_filename_part)
+
+def test_bill_pdf_path_month_folder_and_reprint_same():
+    with tempfile.TemporaryDirectory() as d:
+        bill={"bill_no":"BILL-000006","bill_date":"27 Dec 2026","client":"hafiz kanwal"}
+        p=bill_pdf_path(bill,app_dir=d)
+        assert p==os.path.join(d,"Bills","2026-12","2026-12-27_BILL-000006_hafiz-kanwal.pdf")
+        assert os.path.isdir(os.path.join(d,"Bills","2026-12"))
+        assert bill_pdf_path(bill,app_dir=d)==p  # reprint: same file
+        iso=bill_pdf_path({"bill_no":"BILL-000007","bill_date":"2027-01-03","client":"A/B: C"},
+                          app_dir=d,create=False)
+        assert iso.endswith(os.path.join("2027-01","2027-01-03_BILL-000007_A-B-C.pdf"))
+        assert safe_filename_part("")=="client"
+        assert safe_filename_part("  Ahmed   Ali  ")=="Ahmed-Ali"
+
+def test_auto_backup_weekly_due_and_rotation_keeps_8():
+    with tempfile.TemporaryDirectory() as d:
+        dbp=os.path.join(d,"billing_data.db")
+        with open(dbp,"wb") as fh: fh.write(b"data-v1")
+        today=_date(2026,12,28)
+        made=make_auto_backup(dbp,d,today=today)
+        assert made==os.path.join(d,"Backup","billing_data_2026-12-28.db")
+        assert open(made,"rb").read()==b"data-v1"
+        # recent backup: not due again within 7 days, due after
+        assert make_auto_backup(dbp,d,today=today+_td(days=7)) is None
+        assert not auto_backup_due(os.path.join(d,"Backup"),today+_td(days=7))
+        assert auto_backup_due(os.path.join(d,"Backup"),today+_td(days=8))
+        assert make_auto_backup(dbp,d,today=today+_td(days=8)) is not None
+        # rotation: seed 10 old weekly backups + a safety copy, keep newest 8
+        bdir=os.path.join(d,"Backup")
+        for i in range(10):
+            old=today-_td(days=14+7*i)
+            with open(os.path.join(bdir,f"billing_data_{old.isoformat()}.db"),"wb") as fh:
+                fh.write(b"old")
+        safety=os.path.join(bdir,"billing_data_before_restore_2026-12-01_120000.db")
+        with open(safety,"wb") as fh: fh.write(b"safety")
+        make_auto_backup(dbp,d,today=today+_td(days=9))  # not due, still prunes
+        left=list_auto_backups(bdir)
+        assert len(left)==8
+        assert left[-1][0]==today+_td(days=8)
+        assert os.path.exists(safety)  # safety copies never rotated away
+
+def test_restore_backup_safety_copy_and_validation():
+    with tempfile.TemporaryDirectory() as d:
+        live=DB(os.path.join(d,"billing_data.db"))
+        live.set("shop_name","Old Shop"); live.conn.commit(); live.conn.close()
+        src_db=DB(os.path.join(d,"src.db"))
+        src_db.set("shop_name","Restored Shop"); src_db.conn.commit(); src_db.conn.close()
+        assert is_valid_backup(os.path.join(d,"src.db"))
+        bad=os.path.join(d,"bad.db")
+        with open(bad,"wb") as fh: fh.write(b"not a database")
+        assert not is_valid_backup(bad)
+        with pytest.raises(ValueError):
+            restore_backup(bad,os.path.join(d,"billing_data.db"),d)
+        safety=restore_backup(os.path.join(d,"src.db"),
+                              os.path.join(d,"billing_data.db"),d,
+                              now=_datetime(2026,12,28,6,30,0))
+        assert safety==os.path.join(
+            d,"Backup","billing_data_before_restore_2026-12-28_063000.db")
+        assert is_valid_backup(safety)
+        check=DB(os.path.join(d,"billing_data.db"))
+        assert check.get("shop_name")=="Restored Shop"
+        check.conn.close()
+        old=DB(safety)
+        assert old.get("shop_name")=="Old Shop"
+        old.conn.close()
+
+def test_desktop_shortcut_windows_mocked_and_guards():
+    calls=[]
+    def fake_runner(cmd,**kw):
+        calls.append((cmd,kw))
+    with tempfile.TemporaryDirectory() as d:
+        exe=os.path.join(d,"BillingApp.exe")
+        desktop=os.path.join(d,"Desktop")
+        # non-Windows: no-op, runner never called
+        assert ensure_desktop_shortcut(exe,desktop,platform="linux",
+                                       runner=fake_runner) is None
+        assert calls==[]
+        shortcut,existed=ensure_desktop_shortcut(
+            exe,desktop,platform="win32",runner=fake_runner)
+        assert shortcut==os.path.join(desktop,"Billing App.lnk")
+        assert existed is False
+        cmd,kw=calls[-1]
+        assert cmd[0]=="powershell.exe" and kw["check"] is True
+        script=cmd[-1]
+        assert "CreateShortcut" in script and "Billing App.lnk" in script
+        assert f"$s.TargetPath='{exe}'" in script
+        assert f"$s.WorkingDirectory='{d}'" in script
+        assert f"$s.IconLocation='{exe},0'" in script
+        # moved folder: next run rewrites the same shortcut (existed=True)
+        with open(shortcut,"wb") as fh: fh.write(b"lnk")
+        exe2=os.path.join(d,"Moved","BillingApp.exe")
+        _s,existed2=ensure_desktop_shortcut(exe2,desktop,platform="win32",
+                                            runner=fake_runner)
+        assert existed2 is True
+        assert f"$s.TargetPath='{exe2}'" in calls[-1][0][-1]
+
+def test_make_icon_generates_ico_and_png():
+    # Binary icon is generated at build time, never pushed.
+    from make_icon import make_icons, SIZES
+    with tempfile.TemporaryDirectory() as d:
+        png, ico = make_icons(d)
+        assert os.path.getsize(png) > 0 and os.path.getsize(ico) > 0
+        with open(ico, "rb") as fh:
+            header = fh.read(6)
+        # ICO magic: reserved 0, type 1 (icon), count = number of sizes
+        assert header[0:2] == b"\x00\x00" and header[2:4] == b"\x01\x00"
+        assert int.from_bytes(header[4:6], "little") == len(SIZES)
+        with open(png, "rb") as fh:
+            assert fh.read(8) == b"\x89PNG\r\n\x1a\n"
+
+def test_workflow_generates_icon_before_pyinstaller():
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, ".github", "workflows",
+                           "build-windows.yml")) as fh:
+        wf = fh.read()
+    assert "pillow" in wf
+    assert wf.index("python make_icon.py") < wf.index("pyinstaller --onefile")
+    assert "--icon icon.ico" in wf
