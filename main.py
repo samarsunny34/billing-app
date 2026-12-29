@@ -2432,13 +2432,30 @@ def remove_supplier_item(items, index):
     return sum(num(i["qty"]) * num(i["purchase"]) for i in items)
 
 
-def supplier_enter_action(field_name, has_suggestion=False):
-    """Enter key on Suppliers Step 2 fields: Item Name picks the first
-    suggestion; Qty / Purchase / Sale / Unit add the item (same as
-    pressing + Add Item)."""
+def bill_enter_action(field_name, has_suggestion=False):
+    """Enter key on Bill item row: Item Name picks the first suggestion
+    (then Qty), Qty goes to Price so it can be changed, Price adds the
+    item to the list. Barcode scan in Item Name still adds directly."""
     if field_name == "item":
-        return "pick" if has_suggestion else "add"
-    if field_name in ("qty", "purchase", "sale", "unit"):
+        return "pick" if has_suggestion else "qty"
+    if field_name == "qty":
+        return "price"
+    if field_name == "price":
+        return "add"
+    return "none"
+
+
+def supplier_enter_action(field_name, has_suggestion=False):
+    """Enter key on Suppliers Step 2 fields, same flow as Bill:
+    Item Name picks the first suggestion (then Qty), Qty goes to
+    Purchase Price, Purchase goes to Sale Price, Sale / Unit add."""
+    if field_name == "item":
+        return "pick" if has_suggestion else "qty"
+    if field_name == "qty":
+        return "purchase"
+    if field_name == "purchase":
+        return "sale"
+    if field_name in ("sale", "unit"):
         return "add"
     return "none"
 
@@ -3227,8 +3244,39 @@ def run_app():
     add_btn.config(command=add_item)
     item_e.bind("<<ComboboxSelected>>", fill_price)
     item_e.bind("<FocusOut>", fill_price)
-    for e in (item_e, qty_e, price_e):
-        e.bind("<Return>", add_item)
+
+    def focus_select(entry):
+        entry.focus_set()
+        entry.select_range(0, "end")
+        entry.icursor("end")
+        return "break"
+
+    def qty_enter(_e=None):
+        # Qty Enter -> Price box, price selected so typing replaces it.
+        if bill_enter_action("qty") == "price":
+            return focus_select(price_e)
+        return "break"
+
+    def price_enter(_e=None):
+        # Price Enter -> add item to list; clear_add_row focuses Item.
+        add_item()
+        return "break"
+
+    def item_enter_fallback():
+        # No suggestion open: a scanned/typed barcode still adds at
+        # once; a typed item name goes to Qty like a picked suggestion.
+        name = item_e.get().strip()
+        if name and (db.find_item_by_barcode(name) is not None
+                     or looks_like_barcode(name)):
+            add_item()
+            return "break"
+        fill_price()
+        return focus_select(qty_e)
+
+    qty_e.bind("<Return>", qty_enter)
+    qty_e.bind("<KP_Enter>", qty_enter)
+    price_e.bind("<Return>", price_enter)
+    price_e.bind("<KP_Enter>", price_enter)
     for label in ("Discount", "Previous Balance", "Amount Paid"):
         sum_vars[label].bind("<KeyRelease>", lambda _e: refresh_bill())
 
@@ -3340,8 +3388,8 @@ def run_app():
     attach_suggestions(item_e,
                        lambda: [item_suggestion_label(r["name"], r["stock"]) for r in
                                 db.conn.execute("SELECT name, stock FROM items ORDER BY name")],
-                       fill_price, on_enter_fallback=add_item,
-                       after_pick=lambda: qty_e.focus_set())
+                       fill_price, on_enter_fallback=item_enter_fallback,
+                       after_pick=lambda: focus_select(qty_e))
     phone_e.bind("<FocusOut>", auto_previous)
 
     def delete_selected(_=None):
@@ -5238,8 +5286,11 @@ def run_app():
     attach_suggestions(sup_item,
                        lambda: [item_suggestion_label(r["name"], r["stock"]) for r in
                                 db.conn.execute("SELECT name, stock FROM items ORDER BY name")],
-                       sup_fill_item, on_enter_fallback=lambda: (sup_add_item(), "break")[1],
-                       after_pick=lambda: sup_qty.focus_set())
+                       sup_fill_item,
+                       on_enter_fallback=lambda: (sup_fill_item(), sup_qty.focus_set(),
+                                                  sup_qty.select_range(0, "end"), "break")[3],
+                       after_pick=lambda: (sup_qty.focus_set(),
+                                           sup_qty.select_range(0, "end")))
 
     def sup_add_item():
         name, qty, price = sup_item.get().strip(), num(sup_qty.get()), num(sup_price.get())
@@ -5249,7 +5300,7 @@ def run_app():
             (sup_item if not name else sup_qty).focus_set(); return
         if sale and sale < price:
             sup_msg.config(fg=RED, text="Sale price is less than purchase price.")
-            sup_sale.focus_set(); return
+            sup_sale.focus_set(); sup_sale.select_range(0, "end"); return
         sup_state["items"].append({"name": name, "qty": qty, "purchase": price,
                                    "sale": sale, "unit": sup_unit.get() or "Pcs"})
         sup_items_tree.insert("", "end", values=(name, money(qty), sup_unit.get(),
@@ -5273,9 +5324,16 @@ def run_app():
     sup_items_tree.bind("<ButtonRelease-1>", sup_cross_click)
 
     def sup_enter_add(field_name):
-        # Enter in Qty/Purchase/Sale/Unit = + Add Item; focus returns
-        # to Item Name (sup_add_item does that) for the next item.
-        if supplier_enter_action(field_name) == "add":
+        # Same flow as Bill: Qty Enter -> Purchase (selected, typing
+        # replaces), Purchase Enter -> Sale (selected), Sale/Unit
+        # Enter = + Add Item; focus returns to Item Name.
+        action = supplier_enter_action(field_name)
+        target = {"purchase": sup_price, "sale": sup_sale}.get(action)
+        if target is not None:
+            target.focus_set()
+            target.select_range(0, "end")
+            target.icursor("end")
+        elif action == "add":
             sup_add_item()
         return "break"
     for _w, _f in ((sup_qty, "qty"), (sup_price, "purchase"),

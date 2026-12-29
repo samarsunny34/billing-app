@@ -660,14 +660,36 @@ def test_supplier_item_cross_removal_and_no_low_stock_banner():
     assert 'tk.Button(step2_bar, text="Save Bill + WhatsApp"' in src
     assert 'bill_btns' not in src
 
+def test_bill_enter_flow_qty_to_price_price_adds():
+    from main import bill_enter_action
+    # Item Enter picks suggestion (then Qty); typed name also goes Qty
+    assert bill_enter_action("item", has_suggestion=True)=="pick"
+    assert bill_enter_action("item", has_suggestion=False)=="qty"
+    # Qty Enter goes to Price to change it; Price Enter adds to list
+    assert bill_enter_action("qty")=="price"
+    assert bill_enter_action("price")=="add"
+    assert bill_enter_action("discount")=="none"
+    src=open(os.path.join(os.path.dirname(__file__),"main.py"),encoding="utf-8").read()
+    # Qty/Price Enter bound (incl. keypad), price text selected on Qty Enter
+    assert 'qty_e.bind("<Return>", qty_enter)' in src
+    assert 'qty_e.bind("<KP_Enter>", qty_enter)' in src
+    assert 'price_e.bind("<Return>", price_enter)' in src
+    assert 'price_e.bind("<KP_Enter>", price_enter)' in src
+    assert "return focus_select(price_e)" in src
+    assert "on_enter_fallback=item_enter_fallback" in src
+    # Barcode scan in Item Name still adds directly
+    assert "db.find_item_by_barcode(name) is not None" in src
+
 def test_supplier_enter_adds_item_and_add_items_button():
     from main import supplier_enter_action
-    # Item Name Enter picks first suggestion; no suggestion = add attempt
+    # Item Name Enter picks first suggestion; no suggestion = go to Qty
     assert supplier_enter_action("item", has_suggestion=True)=="pick"
-    assert supplier_enter_action("item", has_suggestion=False)=="add"
-    # Qty/Purchase/Sale/Unit Enter = + Add Item (Samar's Sale Price case)
-    for f in ("qty","purchase","sale","unit"):
-        assert supplier_enter_action(f)=="add"
+    assert supplier_enter_action("item", has_suggestion=False)=="qty"
+    # Same flow as Bill: Qty -> Purchase -> Sale -> add; Unit adds
+    assert supplier_enter_action("qty")=="purchase"
+    assert supplier_enter_action("purchase")=="sale"
+    assert supplier_enter_action("sale")=="add"
+    assert supplier_enter_action("unit")=="add"
     assert supplier_enter_action("bill_no")=="none"
     src=open(os.path.join(os.path.dirname(__file__),"main.py"),encoding="utf-8").read()
     # Enter + keypad Enter bound on all four fields, focus back to Item Name
